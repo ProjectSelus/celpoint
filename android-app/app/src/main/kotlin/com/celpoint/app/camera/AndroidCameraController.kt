@@ -15,6 +15,7 @@ import com.celpoint.core.common.model.CameraEventRecord
 import com.celpoint.core.common.model.CameraMediaItem
 import com.celpoint.core.common.model.CameraStatusSnapshot
 import com.celpoint.core.common.model.PresenceWebhookRequest
+import com.celpoint.core.common.model.PresenceWebhookResponse
 import com.celpoint.core.common.model.RtspCredentialsResponse
 import com.celpoint.core.common.model.ThermalLevel
 import com.celpoint.core.root.CommandExecutor
@@ -60,7 +61,11 @@ class AndroidCameraController(
     private var config: CameraConfig = configStore.getCameraConfig()
 
     private val mediaRepo = CameraMediaRepository(resolveStorageRoot(config.storageMode))
-    private val presenceEvaluator = PresenceEvaluator()
+    private val presenceEvaluator = PresenceEvaluator(
+        monotonicMs = { android.os.SystemClock.elapsedRealtime() },
+        initialWebhookStates = configStore.getPresenceWebhookStates(),
+        onWebhookStatesChanged = { states -> configStore.savePresenceWebhookStates(states) }
+    )
     private val presenceScanner = LanPresenceScanner(commandExecutor)
     private val alertDispatcher = AlertDispatcher()
     private val tflite = TfliteObjectDetector(context)
@@ -218,17 +223,17 @@ class AndroidCameraController(
 
     fun onThermalLevelUpdated(level: ThermalLevel) {
         lastThermalLevel = level
-        val cfg = config
-        val presence = presenceEvaluator.evaluate(cfg.armMode, cfg.presenceDevices, cfg.presenceGraceSec)
-        engine.updateArmAndThermal(presence.armed, level)
+        engine.updateThermal(level)
     }
 
     fun pollPresence() {
         val cfg = config
         if (cfg.armMode == CameraArmMode.AUTO_PRESENCE && cfg.presenceDevices.any { it.enabled }) {
-            // Rede / su roda fora de locks sincronizados
+            // Rede / ping roda fora de locks sincronizados
             val matched = presenceScanner.scanPresentDevices(cfg.presenceDevices)
             presenceEvaluator.updateLanScan(matched, cfg.presenceDevices)
+        } else {
+            presenceEvaluator.clearLanMatches()
         }
         applyEvaluatedPresence(cfg)
     }
@@ -240,7 +245,7 @@ class AndroidCameraController(
             eventBus.emit(CelpointEvent.CameraArmStateChanged(presence.armed, presence.reason))
             logger.info("Presenca", "Estado armado=${presence.armed} (${presence.reason})")
         }
-        engine.updateArmAndThermal(presence.armed, lastThermalLevel)
+        engine.updateArm(presence.armed)
     }
 
     override fun getStatus(): CameraStatusSnapshot {
@@ -300,14 +305,18 @@ class AndroidCameraController(
             storageCapBytes = config.storageCapBytes.coerceAtLeast(256L * 1024L * 1024L),
             timelapseRetentionDays = config.timelapseRetentionDays.coerceIn(1, 90),
             eventRetentionDays = config.eventRetentionDays.coerceIn(1, 180),
+            presenceDevices = config.presenceDevices
+                .take(MAX_PRESENCE_DEVICES)
+                .map { dev ->
+                    dev.copy(
+                        name = dev.name.trim().take(PresenceEvaluator.MAX_DEVICE_NAME_LEN),
+                        ipOrMac = dev.ipOrMac.trim().take(PresenceEvaluator.MAX_DEVICE_NAME_LEN)
+                    )
+                },
             presenceGraceSec = config.presenceGraceSec.coerceIn(0, 3600),
             alertCooldownSec = config.alertCooldownSec.coerceIn(5, 3600)
         )
         val storageChanged = sanitized.storageMode != this.config.storageMode
-        val videoRestartChanged = sanitized.resolution != this.config.resolution ||
-            sanitized.cameraLens != this.config.cameraLens ||
-            sanitized.preBufferSec != this.config.preBufferSec ||
-            storageChanged
         val rtspChanged = sanitized.rtspEnabled != this.config.rtspEnabled ||
             sanitized.rtspPort != this.config.rtspPort
 
@@ -330,6 +339,8 @@ class AndroidCameraController(
                 runCatching { nextServer.start() }
                     .onSuccess {
                         rtspServer = nextServer
+                        val (latestSps, latestPps) = engine.currentParameterSets()
+                        nextServer.setParameterSets(latestSps, latestPps)
                     }
                     .onFailure { err ->
                         val msg = "Falha ao iniciar RTSP na porta ${sanitized.rtspPort}: ${err.message}"
@@ -337,10 +348,8 @@ class AndroidCameraController(
                         logger.error("RTSP", msg)
                     }
             }
-        } else if (videoRestartChanged) {
-            rtspServer.resetParameterSets()
-            rtspServer.disconnectClient()
         }
+        applyEvaluatedPresence(sanitized)
         return sanitized
     }
 
@@ -399,6 +408,8 @@ class AndroidCameraController(
                 runCatching { nextServer.start() }
                     .onSuccess {
                         rtspServer = nextServer
+                        val (latestSps, latestPps) = engine.currentParameterSets()
+                        nextServer.setParameterSets(latestSps, latestPps)
                     }
                     .onFailure { err ->
                         val msg = "Falha ao iniciar RTSP na porta ${currentCfg.rtspPort}: ${err.message}"
@@ -435,7 +446,7 @@ class AndroidCameraController(
     @Synchronized
     override fun rotateRtspPassword(): RtspCredentialsResponse {
         val newPass = configStore.rotateRtspPassword()
-        rtspServer.disconnectClient()
+        rtspServer.disconnectAllClients()
         val ip = getLanIp()
         val port = rtspServer.boundPort()
         return RtspCredentialsResponse(
@@ -503,10 +514,12 @@ class AndroidCameraController(
         return alertDispatcher.sendTest(cfg, channel, engine.latestSnapshot())
     }
 
-    override fun onPresenceWebhook(request: PresenceWebhookRequest): CameraStatusSnapshot {
+    override fun onPresenceWebhook(request: PresenceWebhookRequest): PresenceWebhookResponse {
         presenceEvaluator.onWebhook(request.deviceName, request.present)
-        applyEvaluatedPresence(config)
-        return getStatus()
+        val cfg = config
+        applyEvaluatedPresence(cfg)
+        val presence = presenceEvaluator.evaluate(cfg.armMode, cfg.presenceDevices, cfg.presenceGraceSec)
+        return PresenceWebhookResponse(ok = true, armed = presence.armed)
     }
 
     private fun handleTamper(deltaG: Float) {
@@ -561,5 +574,9 @@ class AndroidCameraController(
             findWritableRemovableCameraDir()?.let { return it }
         }
         return File(context.filesDir, "camera")
+    }
+
+    companion object {
+        private const val MAX_PRESENCE_DEVICES = 20
     }
 }

@@ -9,6 +9,7 @@ import com.celpoint.core.common.model.CameraEventRecord
 import com.celpoint.core.common.model.CameraMediaItem
 import com.celpoint.core.common.model.CameraStatusSnapshot
 import com.celpoint.core.common.model.PresenceWebhookRequest
+import com.celpoint.core.common.model.PresenceWebhookResponse
 import com.celpoint.core.common.model.RtspCredentialsResponse
 import java.io.File
 
@@ -33,5 +34,5 @@ interface CameraFeatureController {
     fun getAlertConfigPublic(): AlertChannelConfigPublic
     fun updateAlertConfig(config: AlertChannelConfig): AlertChannelConfigPublic
     suspend fun testAlert(channel: String): AlertTestResult
-    fun onPresenceWebhook(request: PresenceWebhookRequest): CameraStatusSnapshot
+    fun onPresenceWebhook(request: PresenceWebhookRequest): PresenceWebhookResponse
 }

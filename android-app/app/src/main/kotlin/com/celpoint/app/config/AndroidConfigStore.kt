@@ -24,8 +24,35 @@ class AndroidConfigStore(context: Context) {
             return Base64.decode(existing, Base64.NO_WRAP)
         }
         val generated = TokenManager.generateSecretKey()
-        prefs.edit().putString(KEY_TOKEN_SECRET, Base64.encodeToString(generated, Base64.NO_WRAP)).apply()
+        prefs.edit().putString(KEY_TOKEN_SECRET, Base64.encodeToString(generated, Base64.NO_WRAP)).commit()
         return generated
+    }
+
+    @Synchronized
+    fun getAdminTokenEpoch(): Long = prefs.getLong(KEY_ADMIN_TOKEN_EPOCH, 0L)
+
+    @Synchronized
+    fun saveAdminTokenEpoch(epoch: Long) {
+        prefs.edit().putLong(KEY_ADMIN_TOKEN_EPOCH, epoch).commit()
+    }
+
+    @Synchronized
+    fun getWebhookTokenEpoch(): Long = prefs.getLong(KEY_WEBHOOK_TOKEN_EPOCH, 0L)
+
+    @Synchronized
+    fun saveWebhookTokenEpoch(epoch: Long) {
+        prefs.edit().putLong(KEY_WEBHOOK_TOKEN_EPOCH, epoch).commit()
+    }
+
+    @Synchronized
+    fun getPresenceWebhookStates(): Map<String, String> {
+        val raw = prefs.getString(KEY_PRESENCE_WEBHOOK_STATES, null) ?: return emptyMap()
+        return runCatching { json.decodeFromString<Map<String, String>>(raw) }.getOrDefault(emptyMap())
+    }
+
+    @Synchronized
+    fun savePresenceWebhookStates(states: Map<String, String>) {
+        prefs.edit().putString(KEY_PRESENCE_WEBHOOK_STATES, json.encodeToString(states)).apply()
     }
 
     @Synchronized
@@ -119,6 +146,9 @@ class AndroidConfigStore(context: Context) {
 
     companion object {
         private const val KEY_TOKEN_SECRET = "token_secret"
+        private const val KEY_ADMIN_TOKEN_EPOCH = "admin_token_epoch"
+        private const val KEY_WEBHOOK_TOKEN_EPOCH = "webhook_token_epoch"
+        private const val KEY_PRESENCE_WEBHOOK_STATES = "presence_webhook_states_json"
         private const val KEY_STORE_PASSWORD = "store_password"
         private const val KEY_PASSWORD_HASH = "password_hash"
         private const val KEY_POLICY_ENABLED = "charge_policy_enabled"

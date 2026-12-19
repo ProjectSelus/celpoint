@@ -23,13 +23,18 @@ data class TokenClaims(
 class TokenManager(
     private val secretKey: ByteArray,
     private val ttlSeconds: Long = 86_400L,
-    private val nowProvider: () -> Long = { System.currentTimeMillis() / 1000L }
+    private val nowProvider: () -> Long = { System.currentTimeMillis() / 1000L },
+    initialAdminEpoch: Long = 0L,
+    initialWebhookEpoch: Long = 0L,
+    private val onAdminEpochChanged: (Long) -> Unit = {},
+    private val onWebhookEpochChanged: (Long) -> Unit = {}
 ) {
     init {
         require(secretKey.size >= 32) { "Token secret must be at least 32 bytes." }
     }
 
-    private val currentEpoch = AtomicLong(0L)
+    private val adminEpoch = AtomicLong(initialAdminEpoch)
+    private val webhookEpoch = AtomicLong(initialWebhookEpoch)
 
     private val json = Json { ignoreUnknownKeys = true }
     private val urlEncoder = Base64.getUrlEncoder().withoutPadding()
@@ -44,8 +49,22 @@ class TokenManager(
     }
 
     fun revokeAll() {
-        currentEpoch.incrementAndGet()
+        val next = adminEpoch.incrementAndGet()
+        onAdminEpochChanged(next)
     }
+
+    fun revokeWebhookTokens(): Long {
+        val next = webhookEpoch.incrementAndGet()
+        onWebhookEpochChanged(next)
+        return next
+    }
+
+    fun currentAdminEpoch(): Long = adminEpoch.get()
+
+    fun currentWebhookEpoch(): Long = webhookEpoch.get()
+
+    private fun epochForScope(scope: String): Long =
+        if (scope == SCOPE_PRESENCE_WEBHOOK) webhookEpoch.get() else adminEpoch.get()
 
     private fun issueWithScope(subject: String, scope: String, ttlSeconds: Long): String {
         val now = nowProvider()
@@ -54,7 +73,7 @@ class TokenManager(
             iat = now,
             exp = now + ttlSeconds,
             scope = scope,
-            epoch = currentEpoch.get()
+            epoch = epochForScope(scope)
         )
         val payloadB64 = urlEncoder.encodeToString(json.encodeToString(claims).toByteArray(StandardCharsets.UTF_8))
         val sig = sign(payloadB64.toByteArray(StandardCharsets.US_ASCII))
@@ -78,7 +97,7 @@ class TokenManager(
 
         val now = nowProvider()
         if (now > claims.exp) return null
-        if (claims.epoch != currentEpoch.get()) return null
+        if (claims.epoch != epochForScope(claims.scope)) return null
 
         if (claims.scope != SCOPE_ADMIN && claims.scope != requiredScope) {
             return null
@@ -96,6 +115,7 @@ class TokenManager(
         const val SCOPE_ADMIN = "admin"
         const val SCOPE_WS = "ws"
         const val SCOPE_CAMERA_LIVE = "camera:live"
+        const val SCOPE_PRESENCE_WEBHOOK = "presence:webhook"
         fun fileScope(relativePath: String): String = "file:$relativePath"
         fun cameraMediaScope(kind: String, filename: String): String = "camera:$kind/$filename"
         fun generateSecretKey(): ByteArray = ByteArray(32).also { SecureRandom().nextBytes(it) }

@@ -589,4 +589,99 @@ class RtspTcpServerTest {
             server.stop()
         }
     }
+
+    @Test
+    fun onAccessUnitSetsRtpMarkerOnlyOnLastVclNal() {
+        val server = createConfiguredServer()
+        try {
+            val port = server.boundPort()
+            val auth = Base64.getEncoder().encodeToString("celpoint:rtsp-secret-123".toByteArray())
+            Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 5_000
+                val out = sock.getOutputStream()
+                val input = sock.getInputStream()
+
+                out.write(
+                    ("SETUP rtsp://127.0.0.1:$port/live RTSP/1.0\r\nCSeq: 1\r\n" +
+                        "Authorization: Basic $auth\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n").toByteArray()
+                )
+                out.flush()
+                val sessionId = extractSessionId(readHeadersFrom(input))
+
+                out.write(
+                    ("PLAY rtsp://127.0.0.1:$port/live RTSP/1.0\r\nCSeq: 2\r\n" +
+                        "Session: $sessionId\r\nAuthorization: Basic $auth\r\n\r\n").toByteArray()
+                )
+                out.flush()
+                assertTrue(readHeadersFrom(input).first().contains("200 OK"))
+
+                val aud = byteArrayOf(0x09, 0xF0.toByte())
+                val filler = byteArrayOf(0x0C, 0xFF.toByte())
+                val sei = byteArrayOf(0x06, 0x05, 0x01)
+                val idr1 = ByteArray(40) { 0x11 }.apply { this[0] = 0x65 }
+                val idr2 = ByteArray(40) { 0x22 }.apply { this[0] = 0x65 }
+                // AUD (9) e Filler (12) devem ser descartados; M=1 exclusivamente no último VCL (IDR2)
+                server.onAccessUnit(listOf(aud, sei, idr1, idr2, filler), ptsUs = 500_000L)
+
+                // Ordem esperada: SPS (M=0), PPS (M=0), SEI (M=0), IDR1 (M=0), IDR2 (M=1)
+                val packets = (0 until 5).map { readRtpFrame(input).second }
+                val markers = packets.map { (it[1].toInt() and 0x80) != 0 }
+                val nalTypes = packets.map { it[12].toInt() and 0x1F }
+                val timestamps = packets.map {
+                    ((it[4].toInt() and 0xFF) shl 24) or
+                        ((it[5].toInt() and 0xFF) shl 16) or
+                        ((it[6].toInt() and 0xFF) shl 8) or
+                        (it[7].toInt() and 0xFF)
+                }
+                val seqs = packets.map { ((it[2].toInt() and 0xFF) shl 8) or (it[3].toInt() and 0xFF) }
+                assertEquals(listOf(false, false, false, false, true), markers)
+                assertEquals(listOf(7, 8, 6, 5, 5), nalTypes)
+                assertEquals(listOf(45_000, 45_000, 45_000, 45_000, 45_000), timestamps)
+                assertEquals(listOf(0, 1, 2, 3, 4), seqs)
+
+                // AU composta apenas por não-VCL ([SEI, AUD]) deve ser ignorada
+                server.onAccessUnit(listOf(sei, aud), ptsUs = 550_000L)
+
+                // P-frame multi-slice com último VCL fragmentado em FU-A
+                val p1 = ByteArray(20) { 0x33 }.apply { this[0] = 0x41 }
+                val p2Big = ByteArray(2_000) { 0x44 }.apply { this[0] = 0x41 }
+                server.onAccessUnit(listOf(p1, p2Big), ptsUs = 600_000L)
+                val (_, pktP1) = readRtpFrame(input)
+                val (_, pktFuStart) = readRtpFrame(input)
+                val (_, pktFuEnd) = readRtpFrame(input)
+                assertEquals(false, (pktP1[1].toInt() and 0x80) != 0)
+                assertEquals(false, (pktFuStart[1].toInt() and 0x80) != 0)
+                assertEquals(true, (pktFuEnd[1].toInt() and 0x80) != 0)
+            }
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun disconnectAllClientsEvictsAuthenticatedPreSetupSockets() {
+        val server = createConfiguredServer()
+        try {
+            val port = server.boundPort()
+            val auth = Base64.getEncoder().encodeToString("celpoint:rtsp-secret-123".toByteArray())
+            Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 3_000
+                sock.getOutputStream().write(
+                    ("DESCRIBE rtsp://127.0.0.1:$port/live RTSP/1.0\r\nCSeq: 1\r\n" +
+                        "Authorization: Basic $auth\r\n\r\n").toByteArray()
+                )
+                sock.getOutputStream().flush()
+                val headers = readHeadersFrom(sock.getInputStream())
+                assertTrue(headers.first().contains("200 OK"))
+                val sdpLen = headers.first { it.startsWith("Content-Length:", true) }
+                    .substringAfter(':').trim().toInt()
+                readExactBytes(sock.getInputStream(), sdpLen)
+
+                server.disconnectAllClients()
+                assertEquals(-1, sock.getInputStream().read())
+            }
+        } finally {
+            server.stop()
+        }
+    }
 }

@@ -220,6 +220,12 @@ class CelpointForegroundService : LifecycleService() {
         lifecycleScope.launch(Dispatchers.IO) {
             while (isActive) {
                 evalTriggerChannel.trySend(Unit)
+                delay(15_000L)
+            }
+        }
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            while (isActive) {
                 val cam = cameraController
                 if (cam != null) {
                     runCatching { cam.pollPresence() }
@@ -358,7 +364,13 @@ class CelpointForegroundService : LifecycleService() {
         caFingerprintSha256 = tlsMaterials.caFingerprintSha256
         logger.info("TLS", "CA Local (${tlsMaterials.caFingerprintSha256.take(23)}...) pronta para IP $lanIp.")
 
-        val tokenManager = TokenManager(cfgStore.getOrCreateTokenSecret())
+        val tokenManager = TokenManager(
+            secretKey = cfgStore.getOrCreateTokenSecret(),
+            initialAdminEpoch = cfgStore.getAdminTokenEpoch(),
+            initialWebhookEpoch = cfgStore.getWebhookTokenEpoch(),
+            onAdminEpochChanged = { epoch -> cfgStore.saveAdminTokenEpoch(epoch) },
+            onWebhookEpochChanged = { epoch -> cfgStore.saveWebhookTokenEpoch(epoch) }
+        )
         val staticAssets = StaticAssetProvider { rawPath -> loadWebAsset(rawPath) }
         val vaultKeyManager = VaultKeyManager(cfgStore.getOrCreateVaultSalt())
         val authCoordinator = MasterAuthCoordinator(

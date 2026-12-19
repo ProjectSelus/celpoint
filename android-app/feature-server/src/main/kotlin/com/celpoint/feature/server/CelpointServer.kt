@@ -13,6 +13,7 @@ import com.celpoint.core.common.model.CameraMaskUpdateRequest
 import com.celpoint.core.common.model.ChargePolicyConfig
 import com.celpoint.core.common.model.LogEntry
 import com.celpoint.core.common.model.PresenceWebhookRequest
+import com.celpoint.core.common.model.PresenceWebhookResponse
 import com.celpoint.core.common.model.RootStatus
 import com.celpoint.core.common.model.SystemTelemetrySnapshot
 import com.celpoint.core.common.model.VaultListResponse
@@ -149,12 +150,47 @@ private data class CameraEventWsEnvelope(val type: String, val data: CameraEvent
 private val CAMERA_MEDIA_SCOPE_REGEX =
     Regex("""^camera:(clip|timelapse|snapshot)/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$""")
 
+private const val WEBHOOK_RATE_LIMIT_MAX = 30
+private const val WEBHOOK_RATE_LIMIT_WINDOW_MS = 60_000L
+private const val WEBHOOK_RATE_LIMIT_MAX_IPS = 64
+private const val WEBHOOK_MAX_DEVICE_NAME_LEN = 64
+
+private class SlidingWindowRateLimiter(
+    private val maxRequests: Int,
+    private val windowMs: Long,
+    private val maxIps: Int,
+    private val nowMs: () -> Long = { System.currentTimeMillis() }
+) {
+    private val buckets = object : LinkedHashMap<String, ArrayDeque<Long>>(maxIps, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ArrayDeque<Long>>?): Boolean =
+            size > maxIps
+    }
+
+    @Synchronized
+    fun allow(key: String): Boolean {
+        val now = nowMs()
+        val dq = buckets.getOrPut(key) { ArrayDeque() }
+        while (dq.isNotEmpty() && now - dq.first() >= windowMs) {
+            dq.removeFirst()
+        }
+        if (dq.size >= maxRequests) return false
+        dq.addLast(now)
+        return true
+    }
+}
+
 private val sharedJson = Json {
     ignoreUnknownKeys = true
     encodeDefaults = true
 }
 
 fun Application.configureCelpointModule(deps: CelpointServerDeps) {
+    val webhookRateLimiter = SlidingWindowRateLimiter(
+        maxRequests = WEBHOOK_RATE_LIMIT_MAX,
+        windowMs = WEBHOOK_RATE_LIMIT_WINDOW_MS,
+        maxIps = WEBHOOK_RATE_LIMIT_MAX_IPS
+    )
+
     install(ContentNegotiation) {
         json(sharedJson)
     }
@@ -299,14 +335,18 @@ fun Application.configureCelpointModule(deps: CelpointServerDeps) {
                 req.scope.none { it == '\r' || it == '\n' || it == '\u0000' }
             val validScope = req.scope == TokenManager.SCOPE_WS ||
                 req.scope == TokenManager.SCOPE_CAMERA_LIVE ||
+                req.scope == TokenManager.SCOPE_PRESENCE_WEBHOOK ||
                 validFileScope ||
                 CAMERA_MEDIA_SCOPE_REGEX.matches(req.scope)
             if (!validScope) {
                 call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("Escopo de ticket invalido."))
                 return@post
             }
-            val ttl = 60L
+            val ttl = if (req.scope == TokenManager.SCOPE_PRESENCE_WEBHOOK) 365L * 86_400L else 60L
             val ticket = deps.tokenManager.issueScopedTicket(scope = req.scope, ttlSeconds = ttl)
+            if (req.scope == TokenManager.SCOPE_PRESENCE_WEBHOOK) {
+                call.response.header(HttpHeaders.CacheControl, "no-store")
+            }
             call.respond(TicketResponse(ticket = ticket, expiresInSeconds = ttl))
         }
 
@@ -781,14 +821,48 @@ fun Application.configureCelpointModule(deps: CelpointServerDeps) {
             call.respond(cam.testAlert(body.channel))
         }
 
-        post("/api/v1/camera/presence/webhook") {
+        post("/api/v1/camera/presence/webhook-token") {
             if (!call.requireAdminAuth(deps.tokenManager)) return@post
+            val ttl = 365L * 86_400L
+            val token = deps.tokenManager.issueScopedTicket(
+                scope = TokenManager.SCOPE_PRESENCE_WEBHOOK,
+                ttlSeconds = ttl,
+                subject = "presence-webhook"
+            )
+            call.response.header(HttpHeaders.CacheControl, "no-store")
+            call.respond(TicketResponse(ticket = token, expiresInSeconds = ttl))
+        }
+
+        post("/api/v1/camera/presence/webhook-token/revoke") {
+            if (!call.requireAdminAuth(deps.tokenManager)) return@post
+            deps.tokenManager.revokeWebhookTokens()
+            call.respond(HttpStatusCode.NoContent)
+        }
+
+        post("/api/v1/camera/presence/webhook") {
+            val bearer = call.extractBearerToken()
+            if (bearer == null || deps.tokenManager.verify(bearer, TokenManager.SCOPE_PRESENCE_WEBHOOK) == null) {
+                call.respond(HttpStatusCode.Unauthorized, ApiErrorResponse("Token ausente ou invalido."))
+                return@post
+            }
+            if (!webhookRateLimiter.allow(call.clientIp())) {
+                call.respond(HttpStatusCode.TooManyRequests, ApiErrorResponse("Muitas requisicoes de webhook."))
+                return@post
+            }
             val cam = deps.cameraController ?: run {
                 call.respond(HttpStatusCode.NotImplemented, ApiErrorResponse("Camera Sentinela nao habilitada."))
                 return@post
             }
             val body = call.receive<PresenceWebhookRequest>()
-            call.respond(withContext(Dispatchers.IO) { cam.onPresenceWebhook(body) })
+            val cleanName = body.deviceName.trim()
+            if (cleanName.isEmpty() ||
+                cleanName.length > WEBHOOK_MAX_DEVICE_NAME_LEN ||
+                cleanName.any { it == '\r' || it == '\n' || it == '\u0000' }
+            ) {
+                call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("deviceName invalido (1..64 caracteres)."))
+                return@post
+            }
+            call.respond(withContext(Dispatchers.IO) { cam.onPresenceWebhook(body.copy(deviceName = cleanName)) })
         }
 
         webSocket("/ws/telemetry") {

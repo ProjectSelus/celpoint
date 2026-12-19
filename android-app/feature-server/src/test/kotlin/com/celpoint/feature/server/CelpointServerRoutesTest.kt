@@ -18,6 +18,7 @@ import com.celpoint.core.common.model.ChargeControlState
 import com.celpoint.core.common.model.ChargePolicyConfig
 import com.celpoint.core.common.model.LogEntry
 import com.celpoint.core.common.model.PresenceWebhookRequest
+import com.celpoint.core.common.model.PresenceWebhookResponse
 import com.celpoint.core.common.model.RootStatus
 import com.celpoint.core.common.model.RtspCredentialsResponse
 import com.celpoint.core.common.model.StorageVolumeInfo
@@ -136,8 +137,13 @@ private class FakeCameraController(private val mediaDir: File) : CameraFeatureCo
         return alertCfg.toPublic()
     }
 
+    var lastWebhookRequest: PresenceWebhookRequest? = null
+
     override suspend fun testAlert(channel: String): AlertTestResult = AlertTestResult(ok = true, channelResults = mapOf(channel to "ok"))
-    override fun onPresenceWebhook(request: PresenceWebhookRequest): CameraStatusSnapshot = getStatus()
+    override fun onPresenceWebhook(request: PresenceWebhookRequest): PresenceWebhookResponse {
+        lastWebhookRequest = request
+        return PresenceWebhookResponse(ok = true, armed = !request.present)
+    }
 }
 
 private class FakeServerDeps(
@@ -602,6 +608,181 @@ class CelpointServerRoutesTest {
                 setBody("""{"scope":"file:../segredo"}""")
             }
             assertEquals(HttpStatusCode.BadRequest, badFileTicket.status)
+        } finally {
+            camDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun restrictedPresenceWebhookTokenWorksOnlyOnWebhookEndpoint() = testApplication {
+        val camDir = Files.createTempDirectory("celpoint-srv-presence").toFile()
+        try {
+            val deps = FakeServerDeps(cameraDir = camDir)
+            application { configureCelpointModule(deps) }
+
+            val setupResp = client.post("/api/v1/auth/setup") {
+                contentType(ContentType.Application.Json)
+                setBody(json.encodeToString(AuthCredentialsRequest("MinhaSenhaForte1")))
+            }
+            val adminToken = json.decodeFromString<AuthTokenResponse>(setupResp.bodyAsText()).token
+
+            // Token dedicado via endpoint dedicado
+            val whTokenResp = client.post("/api/v1/camera/presence/webhook-token") {
+                header(HttpHeaders.Authorization, "Bearer $adminToken")
+            }
+            assertEquals(HttpStatusCode.OK, whTokenResp.status)
+            assertEquals("no-store", whTokenResp.headers[HttpHeaders.CacheControl])
+            val whTokenDto = json.decodeFromString<TestTicketResponse>(whTokenResp.bodyAsText())
+            assertEquals(365L * 86_400L, whTokenDto.expiresInSeconds)
+            val whToken = whTokenDto.ticket
+
+            // Também emitido via /api/v1/auth/ticket com scope=presence:webhook
+            val whTicketResp = client.post("/api/v1/auth/ticket") {
+                header(HttpHeaders.Authorization, "Bearer $adminToken")
+                contentType(ContentType.Application.Json)
+                setBody("""{"scope":"presence:webhook"}""")
+            }
+            assertEquals(HttpStatusCode.OK, whTicketResp.status)
+            assertEquals("no-store", whTicketResp.headers[HttpHeaders.CacheControl])
+            val whTicket = json.decodeFromString<TestTicketResponse>(whTicketResp.bodyAsText()).ticket
+
+            // Ambos funcionam no webhook e retornam resposta mínima (sem vazar CameraStatusSnapshot)
+            for (tok in listOf(whToken, whTicket)) {
+                val okResp = client.post("/api/v1/camera/presence/webhook") {
+                    header(HttpHeaders.Authorization, "Bearer $tok")
+                    contentType(ContentType.Application.Json)
+                    setBody(json.encodeToString(PresenceWebhookRequest("Tasker", true)))
+                }
+                assertEquals(HttpStatusCode.OK, okResp.status)
+                val bodyText = okResp.bodyAsText()
+                val dto = json.decodeFromString<PresenceWebhookResponse>(bodyText)
+                assertTrue(dto.ok)
+                assertFalse(dto.armed)
+                assertFalse(bodyText.contains("rtspUrl"))
+                assertFalse(bodyText.contains("activeStoragePath"))
+                assertEquals("Tasker", (deps.cameraController as FakeCameraController).lastWebhookRequest?.deviceName)
+            }
+
+            // deviceName vazio ou > 64 chars -> 400 Bad Request
+            assertEquals(
+                HttpStatusCode.BadRequest,
+                client.post("/api/v1/camera/presence/webhook") {
+                    header(HttpHeaders.Authorization, "Bearer $whToken")
+                    contentType(ContentType.Application.Json)
+                    setBody(json.encodeToString(PresenceWebhookRequest("   ", false)))
+                }.status
+            )
+
+            // Query param ?ticket= deve ser rejeitado no webhook
+            assertEquals(
+                HttpStatusCode.Unauthorized,
+                client.post("/api/v1/camera/presence/webhook?ticket=$whToken") {
+                    contentType(ContentType.Application.Json)
+                    setBody(json.encodeToString(PresenceWebhookRequest("Tasker", false)))
+                }.status
+            )
+
+            // Logout admin NAO invalida o token de webhook de 365 dias
+            assertEquals(
+                HttpStatusCode.NoContent,
+                client.post("/api/v1/auth/logout") {
+                    header(HttpHeaders.Authorization, "Bearer $adminToken")
+                }.status
+            )
+            assertEquals(
+                HttpStatusCode.Unauthorized,
+                client.get("/api/v1/system/telemetry") {
+                    header(HttpHeaders.Authorization, "Bearer $adminToken")
+                }.status
+            )
+            assertEquals(
+                HttpStatusCode.OK,
+                client.post("/api/v1/camera/presence/webhook") {
+                    header(HttpHeaders.Authorization, "Bearer $whToken")
+                    contentType(ContentType.Application.Json)
+                    setBody(json.encodeToString(PresenceWebhookRequest("Tasker", false)))
+                }.status
+            )
+
+            // Novo login admin para testar revogação dedicada do webhook e isolamento de rotas
+            val login2 = client.post("/api/v1/auth/login") {
+                contentType(ContentType.Application.Json)
+                setBody(json.encodeToString(AuthCredentialsRequest("MinhaSenhaForte1")))
+            }
+            val adminToken2 = json.decodeFromString<AuthTokenResponse>(login2.bodyAsText()).token
+
+            // Token restrito NAO pode acessar rotas administrativas ou sensíveis
+            for (path in listOf(
+                "/api/v1/system/telemetry",
+                "/api/v1/camera/config",
+                "/api/v1/vault/status",
+                "/api/v1/camera/snapshot"
+            )) {
+                assertEquals(
+                    HttpStatusCode.Unauthorized,
+                    client.get(path) {
+                        header(HttpHeaders.Authorization, "Bearer $whToken")
+                    }.status
+                )
+            }
+            for (path in listOf(
+                "/api/v1/camera/rtsp/credentials",
+                "/api/v1/camera/presence/webhook-token",
+                "/api/v1/auth/logout"
+            )) {
+                assertEquals(
+                    HttpStatusCode.Unauthorized,
+                    client.post(path) {
+                        header(HttpHeaders.Authorization, "Bearer $whToken")
+                    }.status
+                )
+            }
+            assertEquals(
+                HttpStatusCode.Unauthorized,
+                client.post("/api/v1/auth/ticket") {
+                    header(HttpHeaders.Authorization, "Bearer $whToken")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"scope":"camera:live"}""")
+                }.status
+            )
+
+            // Revogação dedicada invalida webhook token mantendo adminToken2 válido
+            assertEquals(
+                HttpStatusCode.NoContent,
+                client.post("/api/v1/camera/presence/webhook-token/revoke") {
+                    header(HttpHeaders.Authorization, "Bearer $adminToken2")
+                }.status
+            )
+            assertEquals(
+                HttpStatusCode.Unauthorized,
+                client.post("/api/v1/camera/presence/webhook") {
+                    header(HttpHeaders.Authorization, "Bearer $whToken")
+                    contentType(ContentType.Application.Json)
+                    setBody(json.encodeToString(PresenceWebhookRequest("Tasker", true)))
+                }.status
+            )
+            assertEquals(
+                HttpStatusCode.OK,
+                client.get("/api/v1/system/telemetry") {
+                    header(HttpHeaders.Authorization, "Bearer $adminToken2")
+                }.status
+            )
+
+            // Ticket camera:live NAO pode acionar webhook
+            val liveTicketResp = client.post("/api/v1/auth/ticket") {
+                header(HttpHeaders.Authorization, "Bearer $adminToken2")
+                contentType(ContentType.Application.Json)
+                setBody("""{"scope":"camera:live"}""")
+            }
+            val liveTicket = json.decodeFromString<TestTicketResponse>(liveTicketResp.bodyAsText()).ticket
+            assertEquals(
+                HttpStatusCode.Unauthorized,
+                client.post("/api/v1/camera/presence/webhook") {
+                    header(HttpHeaders.Authorization, "Bearer $liveTicket")
+                    contentType(ContentType.Application.Json)
+                    setBody(json.encodeToString(PresenceWebhookRequest("Live", true)))
+                }.status
+            )
         } finally {
             camDir.deleteRecursively()
         }

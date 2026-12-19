@@ -4,13 +4,11 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
-import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.YuvImage
 import android.hardware.camera2.CaptureRequest
+import android.media.Image
 import android.util.Range
 import android.util.Size
 import androidx.annotation.OptIn
@@ -26,6 +24,8 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LiveData
+import androidx.lifecycle.Observer
 import com.celpoint.core.common.model.CameraConfig
 import com.celpoint.core.common.model.CameraEventRecord
 import com.celpoint.core.common.model.CameraRecordingState
@@ -121,13 +121,21 @@ object YuvFrameHelper {
         val effStride = stride.coerceAtLeast(dstW)
         val effSlice = sliceHeight.coerceAtLeast(dstH)
 
-        for (j in 0 until dstH) {
-            val sy = (j.toLong() * srcH / dstH).toInt().coerceIn(0, srcH - 1)
-            val srcRow = sy * yRs
-            val dstRow = j * effStride
-            for (i in 0 until dstW) {
-                val sx = (i.toLong() * srcW / dstW).toInt().coerceIn(0, srcW - 1)
-                out[dstRow + i] = yBuf.get(srcRow + sx * yPs)
+        if (srcW == dstW && srcH == dstH && yPs == 1) {
+            val yDup = yBuf.duplicate()
+            for (j in 0 until dstH) {
+                yDup.position(j * yRs)
+                yDup.get(out, j * effStride, dstW)
+            }
+        } else {
+            for (j in 0 until dstH) {
+                val sy = (j.toLong() * srcH / dstH).toInt().coerceIn(0, srcH - 1)
+                val srcRow = sy * yRs
+                val dstRow = j * effStride
+                for (i in 0 until dstW) {
+                    val sx = (i.toLong() * srcW / dstW).toInt().coerceIn(0, srcW - 1)
+                    out[dstRow + i] = yBuf.get(srcRow + sx * yPs)
+                }
             }
         }
 
@@ -153,19 +161,98 @@ object YuvFrameHelper {
         } else {
             val uStride = (effStride / 2).coerceAtLeast(cW)
             val vStart = uvStart + uStride * (effSlice / 2)
-            for (j in 0 until cH) {
-                val sy = (j.toLong() * srcCH / cH).toInt().coerceIn(0, srcCH - 1)
-                val ub = sy * uRs
-                val vb = sy * vRs
-                val dstURow = uvStart + j * uStride
-                val dstVRow = vStart + j * uStride
-                for (i in 0 until cW) {
-                    val sx = (i.toLong() * srcCW / cW).toInt().coerceIn(0, srcCW - 1)
-                    out[dstURow + i] = uBuf.get(ub + sx * uPs)
-                    out[dstVRow + i] = vBuf.get(vb + sx * vPs)
+            if (srcW == dstW && srcH == dstH && uPs == 1 && vPs == 1) {
+                val uDup = uBuf.duplicate()
+                val vDup = vBuf.duplicate()
+                for (j in 0 until cH) {
+                    uDup.position(j * uRs)
+                    uDup.get(out, uvStart + j * uStride, cW)
+                    vDup.position(j * vRs)
+                    vDup.get(out, vStart + j * uStride, cW)
+                }
+            } else {
+                for (j in 0 until cH) {
+                    val sy = (j.toLong() * srcCH / cH).toInt().coerceIn(0, srcCH - 1)
+                    val ub = sy * uRs
+                    val vb = sy * vRs
+                    val dstURow = uvStart + j * uStride
+                    val dstVRow = vStart + j * uStride
+                    for (i in 0 until cW) {
+                        val sx = (i.toLong() * srcCW / cW).toInt().coerceIn(0, srcCW - 1)
+                        out[dstURow + i] = uBuf.get(ub + sx * uPs)
+                        out[dstVRow + i] = vBuf.get(vb + sx * vPs)
+                    }
                 }
             }
             return vStart + uStride * (effSlice / 2)
+        }
+    }
+
+    /**
+     * Copia frames `YUV_420_888` diretamente para o `Image` retornado por `MediaCodec.getInputImage()`
+     * (`COLOR_FormatYUV420Flexible`), usando cópia por linha sem alocação quando `pixelStride == 1`.
+     */
+    fun fillMediaImageYuv420(src: ImageProxy, dst: Image): Int {
+        val srcW = src.width
+        val srcH = src.height
+        val dstW = dst.width
+        val dstH = dst.height
+        for (p in 0 until 3) {
+            val sp = src.planes[p]
+            val dp = dst.planes[p]
+            val pwSrc = if (p == 0) srcW else srcW / 2
+            val phSrc = if (p == 0) srcH else srcH / 2
+            val pwDst = if (p == 0) dstW else dstW / 2
+            val phDst = if (p == 0) dstH else dstH / 2
+            copyPlane(
+                srcBuf = sp.buffer,
+                srcW = pwSrc,
+                srcH = phSrc,
+                srcRs = sp.rowStride,
+                srcPs = sp.pixelStride,
+                dstBuf = dp.buffer,
+                dstW = pwDst,
+                dstH = phDst,
+                dstRs = dp.rowStride,
+                dstPs = dp.pixelStride
+            )
+        }
+        return dstW * dstH * 3 / 2
+    }
+
+    private fun copyPlane(
+        srcBuf: ByteBuffer,
+        srcW: Int,
+        srcH: Int,
+        srcRs: Int,
+        srcPs: Int,
+        dstBuf: ByteBuffer,
+        dstW: Int,
+        dstH: Int,
+        dstRs: Int,
+        dstPs: Int
+    ) {
+        if (srcW == dstW && srcH == dstH && srcPs == 1 && dstPs == 1) {
+            val sDup = srcBuf.duplicate()
+            val dDup = dstBuf.duplicate()
+            for (j in 0 until dstH) {
+                val sp = j * srcRs
+                sDup.limit(sp + dstW)
+                sDup.position(sp)
+                dDup.clear()
+                dDup.position(j * dstRs)
+                dDup.put(sDup)
+            }
+            return
+        }
+        for (j in 0 until dstH) {
+            val sy = (j.toLong() * srcH / dstH).toInt().coerceIn(0, srcH - 1)
+            val sRow = sy * srcRs
+            val dRow = j * dstRs
+            for (i in 0 until dstW) {
+                val sx = (i.toLong() * srcW / dstW).toInt().coerceIn(0, srcW - 1)
+                dstBuf.put(dRow + i * dstPs, srcBuf.get(sRow + sx * srcPs))
+            }
         }
     }
 
@@ -285,6 +372,74 @@ object YuvFrameHelper {
         return out
     }
 
+    /**
+     * Converte e rotaciona diretamente planos `YUV_420_888` para NV21 (`V` antes de `U`),
+     * evitando o ciclo NV21 -> JPEG -> Bitmap -> Bitmap rotacionado -> JPEG.
+     */
+    fun fillRotatedNv21Planes(
+        srcW: Int,
+        srcH: Int,
+        yBuf: ByteBuffer,
+        yRs: Int,
+        yPs: Int,
+        uBuf: ByteBuffer,
+        uRs: Int,
+        uPs: Int,
+        vBuf: ByteBuffer,
+        vRs: Int,
+        vPs: Int,
+        rotationDegrees: Int,
+        outNv21: ByteArray
+    ): Pair<Int, Int> {
+        val rot = ((rotationDegrees % 360) + 360) % 360
+        val swapDims = rot == 90 || rot == 270
+        val dstW = if (swapDims) srcH else srcW
+        val dstH = if (swapDims) srcW else srcH
+
+        if (rot == 0 && yPs == 1) {
+            val yDup = yBuf.duplicate()
+            for (row in 0 until dstH) {
+                yDup.position(row * yRs)
+                yDup.get(outNv21, row * dstW, dstW)
+            }
+        } else {
+            var pos = 0
+            for (y in 0 until dstH) {
+                for (x in 0 until dstW) {
+                    val (sx, sy) = mapRotatedSourceCoord(x, y, dstW, dstH, srcW, srcH, rot)
+                    outNv21[pos++] = yBuf.get(sy * yRs + sx * yPs)
+                }
+            }
+        }
+
+        val uvStart = dstW * dstH
+        val cW = dstW / 2
+        val cH = dstH / 2
+        if (rot == 0) {
+            var pos = uvStart
+            for (row in 0 until cH) {
+                val vb = row * vRs
+                val ub = row * uRs
+                for (col in 0 until cW) {
+                    outNv21[pos++] = vBuf.get(vb + col * vPs)
+                    outNv21[pos++] = uBuf.get(ub + col * uPs)
+                }
+            }
+        } else {
+            val srcCW = srcW / 2
+            val srcCH = srcH / 2
+            var pos = uvStart
+            for (cy in 0 until cH) {
+                for (cx in 0 until cW) {
+                    val (scx, scy) = mapRotatedSourceCoord(cx, cy, cW, cH, srcCW, srcCH, rot)
+                    outNv21[pos++] = vBuf.get(scy * vRs + scx * vPs)
+                    outNv21[pos++] = uBuf.get(scy * uRs + scx * uPs)
+                }
+            }
+        }
+        return dstW to dstH
+    }
+
     fun toJpegBytes(
         image: ImageProxy,
         quality: Int = 78,
@@ -296,49 +451,25 @@ object YuvFrameHelper {
         val needed = w * h * 3 / 2
         val nv21 = if (reusableNv21 != null && reusableNv21.size == needed) reusableNv21 else ByteArray(needed)
         val yP = image.planes[0]; val uP = image.planes[1]; val vP = image.planes[2]
-        val yBuf = yP.buffer; val yRs = yP.rowStride; val yPs = yP.pixelStride
-        val uBuf = uP.buffer; val uRs = uP.rowStride; val uPs = uP.pixelStride
-        val vBuf = vP.buffer; val vRs = vP.rowStride; val vPs = vP.pixelStride
-
-        var pos = 0
-        for (row in 0 until h) {
-            val base = row * yRs
-            for (col in 0 until w) {
-                nv21[pos++] = yBuf.get(base + col * yPs)
-            }
-        }
-        val cW = w / 2
-        val cH = h / 2
-        for (row in 0 until cH) {
-            val vb = row * vRs
-            val ub = row * uRs
-            for (col in 0 until cW) {
-                nv21[pos++] = vBuf.get(vb + col * vPs)
-                nv21[pos++] = uBuf.get(ub + col * uPs)
-            }
-        }
-
-        val yuvImage = YuvImage(nv21, ImageFormat.NV21, w, h, null)
+        val (dstW, dstH) = fillRotatedNv21Planes(
+            srcW = w,
+            srcH = h,
+            yBuf = yP.buffer,
+            yRs = yP.rowStride,
+            yPs = yP.pixelStride,
+            uBuf = uP.buffer,
+            uRs = uP.rowStride,
+            uPs = uP.pixelStride,
+            vBuf = vP.buffer,
+            vRs = vP.rowStride,
+            vPs = vP.pixelStride,
+            rotationDegrees = rotationDegrees,
+            outNv21 = nv21
+        )
+        val yuvImage = YuvImage(nv21, ImageFormat.NV21, dstW, dstH, null)
         val baos = ByteArrayOutputStream()
-        if (!yuvImage.compressToJpeg(Rect(0, 0, w, h), quality, baos)) return null
-        val rawJpeg = baos.toByteArray()
-        val rot = ((rotationDegrees % 360) + 360) % 360
-        if (rot == 0) return rawJpeg
-
-        val bmp = BitmapFactory.decodeByteArray(rawJpeg, 0, rawJpeg.size) ?: return rawJpeg
-        return try {
-            val matrix = Matrix().apply { postRotate(rot.toFloat()) }
-            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, false)
-            try {
-                val outStream = ByteArrayOutputStream()
-                rotated.compress(Bitmap.CompressFormat.JPEG, quality, outStream)
-                outStream.toByteArray()
-            } finally {
-                if (rotated !== bmp) rotated.recycle()
-            }
-        } finally {
-            bmp.recycle()
-        }
+        if (!yuvImage.compressToJpeg(Rect(0, 0, dstW, dstH), quality, baos)) return null
+        return baos.toByteArray()
     }
 }
 
@@ -360,6 +491,7 @@ class AndroidCameraEngine(
     private val onLog: (String, String) -> Unit
 ) {
     private val pipelineLock = Any()
+    private val encoderStartLock = Any()
     private val analysisExec = Executors.newSingleThreadExecutor()
     private val motionDetector = AdaptiveMotionDetector()
     private val lumaGridBuffer = FloatArray(64 * 48)
@@ -371,6 +503,9 @@ class AndroidCameraEngine(
 
     @Volatile
     private var boundCamera: Camera? = null
+
+    private var observedCameraState: LiveData<CameraState>? = null
+    private var cameraStateObserver: Observer<CameraState>? = null
 
     private var liveEncoder: LiveH264Encoder? = null
     private var timelapseWriter: TimelapseMp4Writer? = null
@@ -396,6 +531,9 @@ class AndroidCameraEngine(
     @Volatile
     var active: Boolean = false
         private set
+
+    @Volatile
+    private var released: Boolean = false
 
     @Volatile
     private var cameraBoundForThermal: Boolean = false
@@ -474,9 +612,14 @@ class AndroidCameraEngine(
                 val clipName = "clip_${now}_${seq}.mp4"
                 val finalFile = mediaRepo.resolveMediaFile("clip", clipName)
                 val preSnap = if (cfg.preBufferSec > 0) {
-                    preBufferRing.snapshotFromKeyFrame()
+                    val s = preBufferRing.snapshotFromKeyFrame()
+                    H264PreBufferRing.Snapshot(
+                        sps = s.sps ?: lastSps?.copyOf(),
+                        pps = s.pps ?: lastPps?.copyOf(),
+                        samples = s.samples
+                    )
                 } else {
-                    H264PreBufferRing.Snapshot(null, null, emptyList())
+                    H264PreBufferRing.Snapshot(lastSps?.copyOf(), lastPps?.copyOf(), emptyList())
                 }
                 val session = runCatching {
                     ClipMuxerSession(
@@ -587,28 +730,41 @@ class AndroidCameraEngine(
         }
     }
 
+    fun updateArm(armed: Boolean) {
+        updateStateInternal(newArmed = armed, newThermal = null)
+    }
+
+    fun updateThermal(thermalLevel: ThermalLevel) {
+        updateStateInternal(newArmed = null, newThermal = thermalLevel)
+    }
+
     fun updateArmAndThermal(armed: Boolean, thermalLevel: ThermalLevel) {
+        updateStateInternal(newArmed = armed, newThermal = thermalLevel)
+    }
+
+    private fun updateStateInternal(newArmed: Boolean?, newThermal: ThermalLevel?) {
         var unbindForThermal = false
         var rebindAfterThermal = false
         var unbindGen = 0L
         var encToRelease: LiveH264Encoder? = null
         val cfgToBind: CameraConfig
         synchronized(pipelineLock) {
-            val prevThermal = this.thermalLevel
-            this.armed = armed
-            this.thermalLevel = thermalLevel
+            if (newArmed != null) this.armed = newArmed
+            if (newThermal != null) this.thermalLevel = newThermal
+            val curArmed = this.armed
+            val curThermal = this.thermalLevel
             cfgToBind = config
-            recordingFsm.updateEnvironment(active = active, armed = armed, thermalLevel = thermalLevel)
-            if (active && thermalLevel == ThermalLevel.CRITICAL && cameraBoundForThermal) {
+            recordingFsm.updateEnvironment(active = active, armed = curArmed, thermalLevel = curThermal)
+            if (active && curThermal == ThermalLevel.CRITICAL && cameraBoundForThermal) {
                 unbindForThermal = true
                 cameraBoundForThermal = false
                 unbindGen = bindGeneration.incrementAndGet()
                 encToRelease = liveEncoder
                 liveEncoder = null
                 preBufferRing.clear()
-            } else if (active && prevThermal == ThermalLevel.CRITICAL &&
-                thermalLevel != ThermalLevel.CRITICAL && !cameraBoundForThermal
-            ) {
+                lastSps = null
+                lastPps = null
+            } else if (active && !released && curThermal != ThermalLevel.CRITICAL && !cameraBoundForThermal) {
                 rebindAfterThermal = true
                 cameraBoundForThermal = true
             }
@@ -623,6 +779,7 @@ class AndroidCameraEngine(
             }
             ContextCompat.getMainExecutor(context).execute {
                 if (bindGeneration.get() != unbindGen) return@execute
+                clearCameraStateObserverOnMain()
                 runCatching { cameraProvider?.unbindAll() }
                 boundCamera = null
             }
@@ -642,7 +799,9 @@ class AndroidCameraEngine(
             onLog("WARN", "Permissao CAMERA nao concedida; aguarde autorizacao na tela do celular.")
             return false
         }
+        var needsBind = false
         synchronized(pipelineLock) {
+            if (released) return false
             config = initialConfig
             this.armed = armed
             this.thermalLevel = thermalLevel
@@ -652,17 +811,24 @@ class AndroidCameraEngine(
 
             if (active) {
                 recordingFsm.updateEnvironment(active = true, armed = armed, thermalLevel = thermalLevel)
-                return true
+                if (thermalLevel != ThermalLevel.CRITICAL && !cameraBoundForThermal) {
+                    cameraBoundForThermal = true
+                    needsBind = true
+                } else {
+                    return true
+                }
+            } else {
+                active = true
+                if (thermalLevel == ThermalLevel.CRITICAL) {
+                    cameraBoundForThermal = false
+                    recordingFsm.updateEnvironment(active = true, armed = armed, thermalLevel = thermalLevel)
+                    return true
+                }
+                cameraBoundForThermal = true
+                needsBind = true
             }
-            active = true
-            if (thermalLevel == ThermalLevel.CRITICAL) {
-                cameraBoundForThermal = false
-                recordingFsm.updateEnvironment(active = true, armed = armed, thermalLevel = thermalLevel)
-                return true
-            }
-            cameraBoundForThermal = true
         }
-        return startEncoderAndBindAsync(initialConfig)
+        return if (needsBind) startEncoderAndBindAsync(initialConfig) else true
     }
 
     private fun submitAnalysisTask(task: () -> Unit) {
@@ -670,25 +836,14 @@ class AndroidCameraEngine(
         runCatching { analysisExec.execute(task) }
     }
 
-    private fun startEncoderAndBindAsync(cfg: CameraConfig): Boolean {
+    private fun startEncoderAndBindAsync(cfg: CameraConfig): Boolean = synchronized(encoderStartLock) {
         val (encW, encH) = if (cfg.resolution == "1080p") 1920 to 1080 else 1280 to 720
         val enc = LiveH264Encoder(
             width = encW,
             height = encH,
             fps = 12,
             bitrate = if (cfg.resolution == "1080p") 2_200_000 else 1_400_000,
-            onNal = { nal, ptsUs, isKey ->
-                if (nal.isNotEmpty()) {
-                    val nalType = nal[0].toInt() and 0x1F
-                    if (nalType == 7) lastSps = nal.copyOf()
-                    else if (nalType == 8) lastPps = nal.copyOf()
-                }
-                synchronized(pipelineLock) {
-                    preBufferRing.push(nal, ptsUs, isKey)
-                    activeClipMuxer?.writeSample(nal, ptsUs, isKey)
-                }
-                rtspServerProvider().onNal(nal, ptsUs)
-            },
+            onNal = { _, _, _ -> },
             onConfig = { sps, pps ->
                 if (sps != null) lastSps = sps.copyOf()
                 if (pps != null) lastPps = pps.copyOf()
@@ -697,38 +852,95 @@ class AndroidCameraEngine(
                     activeClipMuxer?.updateConfig(sps, pps)
                 }
                 rtspServerProvider().setParameterSets(sps, pps)
+            },
+            onAccessUnit = { nals, ptsUs, isKey ->
+                var inlineSps: ByteArray? = null
+                var inlinePps: ByteArray? = null
+                for (nal in nals) {
+                    if (nal.isNotEmpty()) {
+                        val nalType = nal[0].toInt() and 0x1F
+                        if (nalType == 7) {
+                            inlineSps = nal.copyOf()
+                            lastSps = inlineSps
+                        } else if (nalType == 8) {
+                            inlinePps = nal.copyOf()
+                            lastPps = inlinePps
+                        }
+                    }
+                }
+                val annexB = LiveH264Encoder.buildAccessUnitAnnexB(nals)
+                synchronized(pipelineLock) {
+                    if (inlineSps != null || inlinePps != null) {
+                        preBufferRing.updateConfig(inlineSps, inlinePps)
+                        activeClipMuxer?.updateConfig(inlineSps, inlinePps)
+                    }
+                    if (annexB != null) {
+                        val (auBytes, auIsKey) = annexB
+                        preBufferRing.push(auBytes, ptsUs, auIsKey || isKey)
+                        activeClipMuxer?.writeSample(auBytes, ptsUs, auIsKey || isKey)
+                    }
+                }
+                rtspServerProvider().onAccessUnit(nals, ptsUs)
             }
         )
         runCatching { enc.start() }.onFailure { err ->
             val oldEnc: LiveH264Encoder?
+            val failGen: Long
             synchronized(pipelineLock) {
                 oldEnc = liveEncoder
                 liveEncoder = null
                 active = false
                 cameraBoundForThermal = false
-                bindGeneration.incrementAndGet()
+                failGen = bindGeneration.incrementAndGet()
             }
             oldEnc?.let { runCatching { it.release() } }
             runCatching { enc.release() }
+            rtspServerProvider().let {
+                it.disconnectClient()
+                it.resetParameterSets()
+            }
+            ContextCompat.getMainExecutor(context).execute {
+                if (bindGeneration.get() != failGen) return@execute
+                clearCameraStateObserverOnMain()
+                runCatching { cameraProvider?.unbindAll() }
+                boundCamera = null
+            }
             onLog("ERROR", "Falha ao iniciar encoder H.264: ${err.message}")
             return false
         }
         val gen: Long
         val oldEnc: LiveH264Encoder?
         val stillActive: Boolean
+        val replacedExisting: Boolean
         synchronized(pipelineLock) {
-            if (!active || thermalLevel == ThermalLevel.CRITICAL) {
+            if (!active || released || thermalLevel == ThermalLevel.CRITICAL) {
                 oldEnc = enc
                 stillActive = active
+                replacedExisting = false
                 gen = -1L
             } else {
                 oldEnc = liveEncoder
+                replacedExisting = oldEnc != null
+                if (replacedExisting) {
+                    runCatching { activeClipMuxer?.finish() }
+                    activeClipMuxer = null
+                    pendingEventMeta = null
+                    preBufferRing.clear()
+                    lastSps = null
+                    lastPps = null
+                }
                 liveEncoder = enc
                 stillActive = true
                 gen = bindGeneration.incrementAndGet()
             }
         }
         oldEnc?.let { runCatching { it.release() } }
+        if (replacedExisting) {
+            rtspServerProvider().let {
+                it.disconnectClient()
+                it.resetParameterSets()
+            }
+        }
         if (gen < 0L) return stillActive
 
         val targetLens = cfg.cameraLens
@@ -754,10 +966,21 @@ class AndroidCameraEngine(
                 onLog("INFO", "Camera Sentinela iniciada (${encW}x${encH}).")
             }.onFailure { err ->
                 onLog("ERROR", "Falha ao vincular CameraX: ${err.message}")
-                submitAnalysisTask { stop() }
+                submitAnalysisTask {
+                    if (bindGeneration.get() == gen) {
+                        stop()
+                    }
+                }
             }
         }, ContextCompat.getMainExecutor(context))
         return true
+    }
+
+    private fun clearCameraStateObserverOnMain() {
+        val observer = cameraStateObserver ?: return
+        observedCameraState?.removeObserver(observer)
+        observedCameraState = null
+        cameraStateObserver = null
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
@@ -769,6 +992,7 @@ class AndroidCameraEngine(
         gen: Long
     ) {
         if (!active || !cameraBoundForThermal || bindGeneration.get() != gen) return
+        clearCameraStateObserverOnMain()
         provider.unbindAll()
         val selector = if (cameraLens == "front") {
             CameraSelector.DEFAULT_FRONT_CAMERA
@@ -808,7 +1032,8 @@ class AndroidCameraEngine(
 
         val cam = provider.bindToLifecycle(lifecycleOwner, selector, analysis)
         boundCamera = cam
-        cam.cameraInfo.cameraState.observe(lifecycleOwner) { st ->
+        val stateLiveData = cam.cameraInfo.cameraState
+        val observer = Observer<CameraState> { st ->
             if (st.type == CameraState.Type.CLOSED &&
                 st.error != null &&
                 active &&
@@ -827,10 +1052,17 @@ class AndroidCameraEngine(
                 }
             }
         }
+        observedCameraState = stateLiveData
+        cameraStateObserver = observer
+        stateLiveData.observe(lifecycleOwner, observer)
         applyNightExposure()
     }
 
     fun stop() {
+        stopInternal(shutdownAnalysisAfterUnbind = false)
+    }
+
+    private fun stopInternal(shutdownAnalysisAfterUnbind: Boolean) {
         val encToRelease: LiveH264Encoder?
         val unbindGen: Long
         synchronized(pipelineLock) {
@@ -854,17 +1086,31 @@ class AndroidCameraEngine(
             reusableNv21 = null
         }
         encToRelease?.let { runCatching { it.release() } }
-        ContextCompat.getMainExecutor(context).execute {
-            if (bindGeneration.get() != unbindGen) return@execute
-            runCatching { cameraProvider?.unbindAll() }
-            boundCamera = null
+        rtspServerProvider().let {
+            it.disconnectClient()
+            it.resetParameterSets()
+        }
+        val posted = runCatching {
+            ContextCompat.getMainExecutor(context).execute {
+                if (bindGeneration.get() == unbindGen || shutdownAnalysisAfterUnbind) {
+                    clearCameraStateObserverOnMain()
+                    runCatching { cameraProvider?.unbindAll() }
+                    boundCamera = null
+                }
+                if (shutdownAnalysisAfterUnbind) {
+                    analysisExec.shutdown()
+                }
+            }
+        }.isSuccess
+        if (shutdownAnalysisAfterUnbind && !posted) {
+            analysisExec.shutdown()
         }
         onLog("INFO", "Camera Sentinela parada.")
     }
 
     fun release() {
-        stop()
-        analysisExec.shutdown()
+        released = true
+        stopInternal(shutdownAnalysisAfterUnbind = true)
     }
 
     @SuppressLint("RestrictedApi")
@@ -923,7 +1169,7 @@ class AndroidCameraEngine(
                     val writer = timelapseWriter ?: TimelapseMp4Writer(
                         outDir = mediaRepo.timelapseDir(),
                         width = 960,
-                        height = 540,
+                        height = 544,
                         playbackFps = 15,
                         rotationDegrees = lastRotationDegrees
                     ).also { timelapseWriter = it }

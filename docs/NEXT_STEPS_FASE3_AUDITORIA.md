@@ -1,4 +1,4 @@
-# Celpoint — Próximos Passos da Auditoria da Fase 3 (Partes 4 e 5)
+# Celpoint — Próximos Passos da Auditoria da Fase 3 (Parte 5)
 
 Este documento consolida o status das correções da auditoria independente da **Fase 3** (Câmera Sentinela, Edge AI, RTSP, Presença LAN e Alertas) para continuidade direta no **Modo Nuvem**.
 
@@ -18,37 +18,15 @@ Este documento consolida o status das correções da auditoria independente da *
   - `RtspTcpServer`: estado `playing`/`rtpSeq`/`txLock` por `ClientSession`; `DESCRIBE` não sequestra stream ativo; máquina de estados estrita (`SETUP` exige `Transport: RTP/AVP/TCP` unicast; `PLAY` exige `SETUP` + `Session`); rate-limit por IP (sessões autenticadas imunes a `429` externo); `Semaphore` anti-DoS + deadline total de autenticação (anti-Slowloris) + `keepAlive = true`; `MAX_OUTBOUND_FRAMES = 512`; `SPS`/`PPS` com Marker `M=0` e enfileiramento atômico de `SPS+PPS+IDR`; `resetParameterSets()` e IPv6 no SDP.
   - `AlertDispatcher`: IP fixado na conexão real **HTTP/HTTPS** (`PinnedIpSslSocketFactory` + `Host`) e **SMTP**; bloqueio SSRF de IPv4/IPv6 especiais (`0.0.0.0/8`, `fc00::/7`, `64:ff9b::/96`, `2002::/16`); `validateHostSyntax()`/`validateTargetHost()` sem DNS oculto; leitura SMTP com teto rígido por byte (anti-OOM); `expectCode()` estrito RFC 5321; TLS obrigatório antes de `AUTH LOGIN` no `DefaultSmtpTransport`; `SMTP_EMAIL_REGEX` estrito; headers `Date:`/`Message-ID:` + `quoted-printable` RFC 2045; `sanitizeErrorMessage()` cobrindo `%3A`, `/BOT` e fallback de classe; cooldown atômico em falha parcial e silêncio quando todos os canais estão desabilitados.
   - `AndroidCameraController`: `urgentAlertQueue` priorizada para `TAMPER`/`SYSTEM`, validação sintática fora de `@Synchronized`, `runCatching` em `rtspServer.start()`, `resetParameterSets()` + `disconnectClient()` ao reiniciar vídeo ou entrar em `ThermalLevel.CRITICAL`, captura de SPS/PPS inline em `onNal`, relançamento de `CancellationException`.
-
----
-
-## Parte 4 — Presença LAN, Webhook Seguro e Mídia Hardware (`P1-4` e `P1-6`)
-
-### 1. `PresenceEvaluator` (`android-app/feature-camera/src/main/kotlin/com/celpoint/feature/camera/PresenceEvaluator.kt`)
-- Corrigir bypass de `presenceGraceSec` na saída via Webhook:
-  - Atualizar `lastSeenHomeMs = now` enquanto `allHomeMatches.isNotEmpty()` e na transição `present: true -> false` em `onWebhook()`.
-  - Remover a chave de `webhookStates` quando `present == false`.
-  - Não falsificar `lastSeenHomeMs = now` no boot quando não houver match (usar `graceStartedAtMs = now`).
-- Adicionar testes unitários cobrindo: `present = true` -> espera 2h -> `present = false` respeitando integralmente `presenceGraceSec`.
-
-### 2. `LanPresenceScanner` (`android-app/app/src/main/kotlin/com/celpoint/app/camera/LanPresenceScanner.kt`)
-- Normalizar MAC com hífens (`replace('-', ':')`) antes de comparar.
-- Quando `ip neigh show` retornar entrada `STALE` com o MAC alvo, revalidar sondando `InetAddress.getByName(entry.ip).isReachable(900)` (ou `ping -c 1 -W 1` via `commandExecutor`) antes de declarar ausência.
-- Adicionar testes com fake `CommandExecutor` para MAC com hífens e entradas `STALE`.
-
-### 3. Escopo restrito para Webhook de Presença (`CelpointServer.kt` + `TokenManager.kt`)
-- Criar token/escopo dedicado (`SCOPE_PRESENCE_WEBHOOK`) para `POST /api/v1/camera/presence/webhook`, deixando de exigir `SCOPE_ADMIN` (24h).
-- Expor na UI / API fluxo para gerar/rotacionar o token restrito de presença (Tasker / Home Assistant).
-
-### 4. Hardware H.264 / CameraX (`LiveH264Encoder.kt` + `AndroidCameraEngine.kt`)
-- Em `LiveH264Encoder.selectAvcCodec()`:
-  - Priorizar `info.isHardwareAccelerated` (`minSdk = 29`).
-  - Suportar `COLOR_FormatYUV420Flexible` via `MediaCodec.getInputImage(inIdx)`.
-- Preservar Access Units multi-NAL (ex.: `SEI`/`AUD` + slices) juntas para `MediaMuxer` em `ClipMuxerSession.writeSample()`.
-- No `RtspTcpServer` / `LiveH264Encoder`: marcar bit RTP Marker `M=1` apenas no último NAL VCL da Access Unit.
-- Em `AndroidCameraEngine.bindCameraUseCases()`: guardar referência do `Observer<CameraState>` anterior e removê-lo antes de registrar o novo (elimina vazamento cumulativo a cada rebind).
-- Em `YuvFrameHelper`:
-  - Usar cópia em bloco por linha (`yBuf.get(out, dstRow, dstW)`) quando `srcW == dstW && yPs == 1`.
-  - Rotacionar NV21 diretamente antes de uma única chamada `YuvImage.compressToJpeg` (remove ciclo NV21 -> JPEG -> Bitmap -> Bitmap rotacionado -> JPEG).
+- **Parte 4 (`P1-4` e `P1-6` — Presença LAN, Webhook restrito e Hardware H.264/CameraX):**
+  - `PresenceEvaluator`: corrigido bypass de `presenceGraceSec` na saída via webhook (`wasPresent` reinicia `lastSeenHomeMs`/`graceStartedAtMs`), remoção da chave de `webhookStates` ao receber `present == false`, boot sem falso `lastSeenHomeMs`, e respeito à carência em saída webhook-only sem dispositivos LAN configurados.
+  - `LanPresenceScanner`: normalização de MAC com hífens (`replace('-', ':')`), revalidação de entradas `STALE` em `ip neigh show` via `ipReachabilityProbe` (`InetAddress.isReachable(900)` + fallback `ping -c 1 -W 1`), e injeção de `procArpFile`/`ipReachabilityProbe` para testes JVM.
+  - `TokenManager` + `CelpointServer`: criado `SCOPE_PRESENCE_WEBHOOK = "presence:webhook"`, endpoint admin `POST /api/v1/camera/presence/webhook-token` (TTL 365 dias, `Cache-Control: no-store`), suporte em `POST /api/v1/auth/ticket`, e troca da proteção de `POST /api/v1/camera/presence/webhook` para aceitar `SCOPE_PRESENCE_WEBHOOK` (e `SCOPE_ADMIN`), bloqueando demais escopos.
+  - `RtspTcpServer`: adicionado `onAccessUnit(nals, ptsUs)` marcando RTP Marker `M=1` exclusivamente no último NAL VCL (`1..5`) da Access Unit; `onNal` delega para `onAccessUnit`.
+  - `LiveH264Encoder` + `TimelapseMp4Writer`: seleção pura `chooseBestAvcCodec()` priorizando `isHardwareAccelerated` e `COLOR_FormatYUV420Flexible` via `MediaCodec.getInputImage(inIdx)` (com fallback seguro), `buildAccessUnitAnnexB()` preservando Access Units multi-NAL (ex.: `SEI` + slices) juntas para `MediaMuxer` em `ClipMuxerSession.writeSample()`, e `onAccessUnit` opcional.
+  - `AndroidCameraEngine` + `YuvFrameHelper`: cópia em bloco por linha com `.duplicate()` quando `srcW == dstW && srcH == dstH && pixelStride == 1`, `fillMediaImageYuv420()`, `fillRotatedNv21Planes()` (rotação CW `0°/90°/180°/270°` direta em NV21 sem ciclo `Bitmap`), wiring de `onAccessUnit`, e remoção do `Observer<CameraState>` anterior antes de rebind/unbind.
+  - **Hardening da rodada Goldfish da Parte 4:** épocas persistidas e separadas (`adminEpoch` / `webhookEpoch` com `.commit()`) + `POST /api/v1/camera/presence/webhook-token/revoke`, resposta mínima `PresenceWebhookResponse` + rate-limit + validação `deviceName` (`1..64`), `ip neigh show` autoritativo sobre `/proc/net/arp` `0x2`, validação estrita de IPv4/MAC + `ProcessBuilder` `ping` fora da shell root, `pollPresence()` desacoplado do loop de bateria, `webhookStates` persistido/case-insensitive/limitado + relógio monotônico + `DISARMED -> AUTO_PRESENCE` com carência, `bufCap` consultado antes de `getInputImage()` para `queueInputBuffer`, bootstrap de `SPS`/`PPS` com `preBufferSec == 0`, fallback HW→SW com `isSizeSupported` + `timelapse` `960×544`, `INFO_OUTPUT_FORMAT_CHANGED`/buffer combinado `CODEC_CONFIG | KEY_FRAME`, drain no EOS do `TimelapseMp4Writer`, `disconnectAllClients()` na rotação RTSP, `paramSets` atômico + filtro `10/11/12` no `RtspTcpServer`, limpeza de `CameraX`/`Observer` em falha de `enc.start()` e shutdown seguro de `analysisExec`.
+  - Testes adicionados/expandidos: `SecurityPrimitivesTest`, `PresenceEvaluatorTest`, `LanPresenceScannerTest`, `CelpointServerRoutesTest`, `RtspTcpServerTest`, `H264AndYuvHelperTest`.
 
 ---
 
@@ -58,6 +36,7 @@ Este documento consolida o status das correções da auditoria independente da *
 - **Alinhamento da Grade ROI (`P1-3`):** capturar `naturalWidth` / `naturalHeight` no `onLoad` da `<img>` e aplicar `aspectRatio: "${naturalWidth} / ${naturalHeight}"` dinamicamente ao container pai (`max-h-[60vh] mx-auto w-fit`), garantindo alinhamento exato em celulares na vertical (9:16 / 4:3).
 - **Acessibilidade da Grade 32×24 (`P2-3`):** implementar *roving `tabIndex`* (`role="grid"`, apenas 1 célula com `tabIndex={0}`, demais `tabIndex={-1}`, navegação por `ArrowUp/Down/Left/Right`).
 - **Formulário SMTP (`P1-5 Web`):** trocar `<input type="email">` por `<input type="text">` em **Usuário SMTP** (permite `apikey`, `AKIA...`, SASL) e adicionar checkbox para `smtpStartTls`.
+- **Token restrito de presença na UI (`P1-4` UI):** expor botão para gerar/copiar/revogar o token restrito via `POST /api/v1/camera/presence/webhook-token` e `POST /api/v1/camera/presence/webhook-token/revoke` (Tasker / Home Assistant).
 - **Download de mídia (`P2-2`):** gerar novo ticket escopado ao clicar em **"Baixar"** no modal `<video>`.
 - **Testes Vitest (`CameraSentinel.test.tsx`):** cobrir proporção retrato (`720×1280`), submissão de `smtpUser = "apikey"` e navegação por teclado na grade ROI.
 

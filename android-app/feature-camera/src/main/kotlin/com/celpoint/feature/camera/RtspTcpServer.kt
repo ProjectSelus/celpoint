@@ -63,11 +63,10 @@ class RtspTcpServer(
     private val connectionPermits = Semaphore(maxConcurrentConnections.coerceAtLeast(1))
     private val openSockets: MutableSet<Socket> = Collections.synchronizedSet(HashSet())
 
-    @Volatile
-    private var sps: ByteArray? = null
+    private val paramLock = Any()
 
     @Volatile
-    private var pps: ByteArray? = null
+    private var paramSets: Pair<ByteArray?, ByteArray?> = null to null
 
     private val ssrc = 0x43454C50 // "CELP"
     private val threadCounter = AtomicInteger(0)
@@ -117,13 +116,18 @@ class RtspTcpServer(
     fun boundPort(): Int = serverSocket?.localPort ?: boundPortCache
 
     fun setParameterSets(spsNal: ByteArray?, ppsNal: ByteArray?) {
-        if (spsNal != null && spsNal.isNotEmpty()) sps = spsNal.copyOf()
-        if (ppsNal != null && ppsNal.isNotEmpty()) pps = ppsNal.copyOf()
+        synchronized(paramLock) {
+            val (curSps, curPps) = paramSets
+            val nextSps = if (spsNal != null && spsNal.isNotEmpty()) spsNal.copyOf() else curSps
+            val nextPps = if (ppsNal != null && ppsNal.isNotEmpty()) ppsNal.copyOf() else curPps
+            paramSets = nextSps to nextPps
+        }
     }
 
     fun resetParameterSets() {
-        sps = null
-        pps = null
+        synchronized(paramLock) {
+            paramSets = null to null
+        }
     }
 
     @Synchronized
@@ -147,6 +151,18 @@ class RtspTcpServer(
             activeSession.also { activeSession = null }
         }
         session?.close()
+    }
+
+    /**
+     * Desconecta o cliente ativo e fecha todos os sockets abertos (incluindo conexões
+     * autenticadas pré-`SETUP`), usado ao rotacionar a senha RTSP.
+     */
+    fun disconnectAllClients() {
+        disconnectClient()
+        val snapshot = synchronized(openSockets) { openSockets.toList() }
+        for (sock in snapshot) {
+            runCatching { sock.close() }
+        }
     }
 
     @Synchronized
@@ -602,8 +618,8 @@ class RtspTcpServer(
         if (ip.contains(':') && !ip.startsWith('[')) "[$ip]" else ip
 
     private fun buildSdp(ip: String): String? {
-        val s = sps ?: return null
-        val p = pps ?: return null
+        val (s, p) = paramSets
+        if (s == null || p == null) return null
         val addrType = if (ip.contains(':')) "IP6" else "IP4"
         val enc = Base64.getEncoder()
         val spsB64 = enc.encodeToString(s)
@@ -632,30 +648,52 @@ class RtspTcpServer(
      * pacotes RTP na fila limitada do cliente ativo de forma atômica por grupo (SPS+PPS+IDR).
      */
     fun onNal(nal: ByteArray, ptsUs: Long) {
-        if (nal.isEmpty()) return
-        val nalType = nal[0].toInt() and 0x1F
-        if (nalType == 7) {
-            sps = nal.copyOf()
-            return
+        onAccessUnit(listOf(nal), ptsUs)
+    }
+
+    /**
+     * Enfileira uma Access Unit inteira (ex.: `[SEI, slice1, slice2]`) marcando o bit RTP Marker
+     * (`M=1`) exclusivamente no último NAL VCL (tipo `1..5`) da unidade, conforme RFC 6184 §5.1.
+     */
+    fun onAccessUnit(nals: List<ByteArray>, ptsUs: Long) {
+        if (nals.isEmpty()) return
+        val filtered = ArrayList<ByteArray>(nals.size)
+        var newSps: ByteArray? = null
+        var newPps: ByteArray? = null
+        for (nal in nals) {
+            if (nal.isEmpty()) continue
+            val nalType = nal[0].toInt() and 0x1F
+            when (nalType) {
+                7 -> newSps = nal.copyOf()
+                8 -> newPps = nal.copyOf()
+                9, 10, 11, 12 -> Unit // AUD, EOSeq, EOStream, Filler descartados no RTSP
+                else -> filtered += nal
+            }
         }
-        if (nalType == 8) {
-            pps = nal.copyOf()
-            return
+        if (newSps != null || newPps != null) {
+            setParameterSets(newSps, newPps)
         }
+        if (filtered.isEmpty()) return
+        val lastVclIndex = filtered.indexOfLast { (it[0].toInt() and 0x1F) in 1..5 }
+        if (lastVclIndex < 0) return
+        // Garante conforme RFC 6184 §5.1 que nenhum NAL não-VCL seja enviado após o pacote com M=1
+        val trimmed = if (lastVclIndex < filtered.lastIndex) filtered.subList(0, lastVclIndex + 1) else filtered
+        val hasIdr = trimmed.any { (it[0].toInt() and 0x1F) == 5 }
+
         val session = activeSession ?: return
+        val (curSps, curPps) = paramSets
         synchronized(session.txLock) {
             if (session.closed || !session.playing) return
+            if (session.needIdrAfterDrop && !hasIdr) return
 
-            val isIdr = (nalType == 5)
-            if (session.needIdrAfterDrop && !isIdr) return
-
-            val isVcl = nalType in 1..5
-            val nalsToSend = ArrayList<Pair<ByteArray, Boolean>>(3)
-            if (isIdr) {
-                sps?.let { nalsToSend += it to false }
-                pps?.let { nalsToSend += it to false }
+            val nalsToSend = ArrayList<Pair<ByteArray, Boolean>>(trimmed.size + 2)
+            if (hasIdr) {
+                curSps?.let { nalsToSend += it to false }
+                curPps?.let { nalsToSend += it to false }
             }
-            nalsToSend += nal to isVcl
+            for (idx in trimmed.indices) {
+                nalsToSend += trimmed[idx] to (idx == lastVclIndex)
+            }
 
             val totalPackets = nalsToSend.sumOf { (bytes, _) -> countRtpPackets(bytes.size) }
             if (session.outboundQueue.remainingCapacity() < totalPackets) {
@@ -663,7 +701,7 @@ class RtspTcpServer(
                 return
             }
 
-            if (isIdr) {
+            if (hasIdr) {
                 session.needIdrAfterDrop = false
             }
             for ((bytes, isAuEnd) in nalsToSend) {

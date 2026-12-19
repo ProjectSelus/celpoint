@@ -55,6 +55,58 @@ class SecurityPrimitivesTest {
     }
 
     @Test
+    fun splitEpochsIsolateLogoutFromWebhookTokensAndPersistAcrossRestart() {
+        var clock = 1_700_000_000L
+        val secret = TokenManager.generateSecretKey()
+        var savedAdminEpoch = 0L
+        var savedWebhookEpoch = 0L
+
+        val mgr1 = TokenManager(
+            secretKey = secret,
+            ttlSeconds = 600L,
+            nowProvider = { clock },
+            initialAdminEpoch = savedAdminEpoch,
+            initialWebhookEpoch = savedWebhookEpoch,
+            onAdminEpochChanged = { savedAdminEpoch = it },
+            onWebhookEpochChanged = { savedWebhookEpoch = it }
+        )
+
+        val admin0 = mgr1.issue("admin")
+        val webhook0 = mgr1.issueScopedTicket(TokenManager.SCOPE_PRESENCE_WEBHOOK, ttlSeconds = 365L * 86_400L)
+
+        // Logout revoga apenas admin/sessão; webhook continua válido
+        mgr1.revokeAll()
+        assertEquals(1L, savedAdminEpoch)
+        assertEquals(0L, savedWebhookEpoch)
+        assertNull(mgr1.verify(admin0))
+        assertNotNull(mgr1.verify(webhook0, TokenManager.SCOPE_PRESENCE_WEBHOOK))
+
+        // Novo token admin emitido após logout
+        val admin1 = mgr1.issue("admin")
+        assertNotNull(mgr1.verify(admin1))
+
+        // Revogação dedicada de webhook não derruba sessão admin
+        mgr1.revokeWebhookTokens()
+        assertEquals(1L, savedWebhookEpoch)
+        assertNull(mgr1.verify(webhook0, TokenManager.SCOPE_PRESENCE_WEBHOOK))
+        assertNotNull(mgr1.verify(admin1))
+
+        // Novo webhook emitido na época 1 deve sobreviver a restart com épocas persistidas
+        val webhook1 = mgr1.issueScopedTicket(TokenManager.SCOPE_PRESENCE_WEBHOOK, ttlSeconds = 365L * 86_400L)
+        val restarted = TokenManager(
+            secretKey = secret,
+            ttlSeconds = 600L,
+            nowProvider = { clock },
+            initialAdminEpoch = savedAdminEpoch,
+            initialWebhookEpoch = savedWebhookEpoch
+        )
+        assertNull(restarted.verify(admin0))
+        assertNull(restarted.verify(webhook0, TokenManager.SCOPE_PRESENCE_WEBHOOK))
+        assertNotNull(restarted.verify(admin1))
+        assertNotNull(restarted.verify(webhook1, TokenManager.SCOPE_PRESENCE_WEBHOOK))
+    }
+
+    @Test
     fun localCaGeneratorCreatesValidCaAndServerCertWithSans() {
         val tempDir = Files.createTempDirectory("celpoint-ca-test").toFile()
         try {

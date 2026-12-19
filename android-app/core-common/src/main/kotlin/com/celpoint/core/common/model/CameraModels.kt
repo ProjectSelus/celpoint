@@ -193,6 +193,12 @@ data class PresenceWebhookRequest(
 )
 
 @Serializable
+data class PresenceWebhookResponse(
+    val ok: Boolean,
+    val armed: Boolean
+)
+
+@Serializable
 data class AlertTestRequest(val channel: String = "all")
 
 @Serializable
