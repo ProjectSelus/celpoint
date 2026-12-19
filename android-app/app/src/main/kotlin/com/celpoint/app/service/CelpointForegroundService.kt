@@ -67,6 +67,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.net.Inet4Address
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class CelpointForegroundService : LifecycleService() {
 
@@ -95,17 +97,41 @@ class CelpointForegroundService : LifecycleService() {
         @Volatile
         var cameraFgsElevated: Boolean = false
             private set
+
+        private val shutdownLatchLock = Any()
+        private val pendingShutdownLatches = mutableListOf<CountDownLatch>()
     }
 
-    private lateinit var configStore: AndroidConfigStore
-    private lateinit var telemetryCollector: AndroidTelemetryCollector
+    private val fgsLock = Any()
+    private val serverLifecycleLock = Any()
+
+    @Volatile
+    private var serviceDestroyed: Boolean = false
+
+    @Volatile
+    private var activeHttpsPort: Int = 8443
+
+    @Volatile
+    private var configStore: AndroidConfigStore? = null
+
+    @Volatile
+    private var telemetryCollector: AndroidTelemetryCollector? = null
+
     private val eventBus = CelpointEventBus()
     private val logger = RingBufferLogger(500)
     private val rootExecutor = LibSuCommandExecutor()
-    private lateinit var sysfsDriver: SysfsBatteryDriver
-    private lateinit var chargeController: BatteryChargeController
-    private lateinit var thermalGuard: ThermalGuard
-    private lateinit var cameraController: AndroidCameraController
+
+    @Volatile
+    private var sysfsDriver: SysfsBatteryDriver? = null
+
+    @Volatile
+    private var chargeController: BatteryChargeController? = null
+
+    @Volatile
+    private var thermalGuard: ThermalGuard? = null
+
+    @Volatile
+    private var cameraController: AndroidCameraController? = null
 
     private val telemetryState = MutableStateFlow<SystemTelemetrySnapshot?>(null)
     private val evalTriggerChannel = Channel<Unit>(Channel.CONFLATED)
@@ -139,39 +165,36 @@ class CelpointForegroundService : LifecycleService() {
 
     override fun onCreate() {
         super.onCreate()
+        serviceDestroyed = false
         isRunning = true
         serviceStartedAtMs = SystemClock.elapsedRealtime()
 
-        configStore = AndroidConfigStore(this)
-        telemetryCollector = AndroidTelemetryCollector(this)
-        sysfsDriver = SysfsBatteryDriver(rootExecutor)
-        chargeController = BatteryChargeController(sysfsDriver, eventBus)
-        thermalGuard = ThermalGuard(eventBus)
-        cameraController = AndroidCameraController(
-            context = this,
-            lifecycleOwner = this,
-            configStore = configStore,
-            commandExecutor = rootExecutor,
-            eventBus = eventBus,
-            logger = logger,
-            scope = lifecycleScope,
-            getLanIp = { activeLanIp },
-            onRequestFgsCameraElevation = { elevateForegroundTypeWithCamera() }
-        )
-
+        // P0 #1: Start foreground FIRST on Main Thread before any SharedPreferences/disk/TFLite I/O
         createNotificationChannel()
-        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-        } else {
-            0
-        }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification("Iniciando Celpoint Hub..."), fgsType)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification("Iniciando Celpoint Hub..."), 0)
             cameraFgsElevated = true
-        } else if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            elevateForegroundTypeWithCamera()
+        } else {
+            val hasCameraPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+            val initialType = if (hasCameraPerm) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            }
+            val startedWithCam = runCatching {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification("Iniciando Celpoint Hub..."), initialType)
+                hasCameraPerm
+            }.getOrElse {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    buildNotification("Iniciando Celpoint Hub..."),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+                false
+            }
+            cameraFgsElevated = startedWithCam
         }
 
         acquireLocks()
@@ -197,8 +220,11 @@ class CelpointForegroundService : LifecycleService() {
         lifecycleScope.launch(Dispatchers.IO) {
             while (isActive) {
                 evalTriggerChannel.trySend(Unit)
-                runCatching { cameraController.pollPresence() }
-                latestCameraStatus = runCatching { cameraController.getStatus() }.getOrNull()
+                val cam = cameraController
+                if (cam != null) {
+                    runCatching { cam.pollPresence() }
+                    latestCameraStatus = runCatching { cam.getStatus() }.getOrNull()
+                }
                 delay(15_000L)
             }
         }
@@ -206,14 +232,15 @@ class CelpointForegroundService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
-        if (intent?.action == ACTION_CAMERA_PERMISSION_GRANTED && ::cameraController.isInitialized) {
+        if (intent?.action == ACTION_CAMERA_PERMISSION_GRANTED) {
             val elevated = elevateForegroundTypeWithCamera()
             lifecycleScope.launch(Dispatchers.IO) {
+                val cam = cameraController ?: return@launch
                 runCatching {
                     if (elevated) {
-                        cameraController.startIfEnabled()
+                        cam.startIfEnabled()
                     }
-                    latestCameraStatus = cameraController.getStatus()
+                    latestCameraStatus = cam.getStatus()
                 }.onFailure { err ->
                     logger.warn("Camera", "Falha ao iniciar camera apos permissao: ${err.message}")
                 }
@@ -233,19 +260,36 @@ class CelpointForegroundService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        serviceDestroyed = true
         isRunning = false
         cameraFgsElevated = false
         evalTriggerChannel.close()
         runCatching { unregisterReceiver(batteryReceiver) }
         runCatching { networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) } }
-        val srv = server
-        server = null
-        val mdns = mdnsBroadcaster
-        mdnsBroadcaster = null
-        runCatching { cameraController.shutdown() }
+        val latch = CountDownLatch(1)
+        synchronized(shutdownLatchLock) {
+            pendingShutdownLatches.add(latch)
+        }
+        val camRef = cameraController
+        cameraController = null
         Thread({
-            runCatching { mdns?.unregister() }
-            runCatching { srv?.stop() }
+            try {
+                runCatching { camRef?.shutdown() }
+                synchronized(serverLifecycleLock) {
+                    val srv = server
+                    server = null
+                    val mdns = mdnsBroadcaster
+                    mdnsBroadcaster = null
+                    serverDeps = null
+                    runCatching { mdns?.unregister() }
+                    runCatching { srv?.stop() }
+                }
+            } finally {
+                latch.countDown()
+                synchronized(shutdownLatchLock) {
+                    pendingShutdownLatches.remove(latch)
+                }
+            }
         }, "celpoint-shutdown").start()
         releaseLocks()
         logger.info("Service", "CelpointForegroundService encerrado.")
@@ -253,9 +297,46 @@ class CelpointForegroundService : LifecycleService() {
     }
 
     private fun startCoreServices() {
+        // Wait for any previous service instance's server shutdown to finish (prevents BindException on fast restart)
+        val latches = synchronized(shutdownLatchLock) { pendingShutdownLatches.toList() }
+        for (latch in latches) {
+            runCatching { latch.await(5L, TimeUnit.SECONDS) }
+        }
+        if (serviceDestroyed) return
+
+        val cfgStore = AndroidConfigStore(this)
+        val telCollector = AndroidTelemetryCollector(this)
+        val sysDriver = SysfsBatteryDriver(rootExecutor)
+        val chgCtrl = BatteryChargeController(sysDriver, eventBus)
+        val thGuard = ThermalGuard(eventBus)
+        val camCtrl = AndroidCameraController(
+            context = this,
+            lifecycleOwner = this,
+            configStore = cfgStore,
+            commandExecutor = rootExecutor,
+            eventBus = eventBus,
+            logger = logger,
+            scope = lifecycleScope,
+            getLanIp = { activeLanIp },
+            onRequestFgsCameraElevation = { elevateForegroundTypeWithCamera() }
+        )
+        camCtrl.initialize()
+
+        configStore = cfgStore
+        telemetryCollector = telCollector
+        sysfsDriver = sysDriver
+        chargeController = chgCtrl
+        thermalGuard = thGuard
+        cameraController = camCtrl
+        activeHttpsPort = cfgStore.getHttpsPort()
+        if (serviceDestroyed) {
+            camCtrl.shutdown()
+            return
+        }
+
         logger.info("Boot", "Sondando permissoes Root e nos sysfs de bateria...")
-        val rootStatus = chargeController.refreshRootStatus()
-        chargeController.reconcileOnStartup()
+        val rootStatus = chgCtrl.refreshRootStatus()
+        chgCtrl.reconcileOnStartup()
         if (rootStatus.rootAvailable) {
             runCatching { rootExecutor.exec("dumpsys deviceidle whitelist +$packageName") }
             runCatching { rootExecutor.exec("appops set $packageName SYSTEM_ALERT_WINDOW allow") }
@@ -265,32 +346,32 @@ class CelpointForegroundService : LifecycleService() {
             "Root=${rootStatus.rootAvailable}, driver=${rootStatus.detectedDriver ?: "nenhum"}"
         )
 
-        val lanIp = telemetryCollector.resolveLanIpv4()
+        val lanIp = telCollector.resolveLanIpv4()
         activeLanIp = lanIp
         val tlsDir = File(filesDir, "tls")
         val tlsMaterials = LocalCaGenerator.generateOrLoadMaterials(
             storageDir = tlsDir,
             lanIp = lanIp,
             hostname = "celpoint.local",
-            storePassword = configStore.getOrCreateKeystorePassword()
+            storePassword = cfgStore.getOrCreateKeystorePassword()
         )
         caFingerprintSha256 = tlsMaterials.caFingerprintSha256
         logger.info("TLS", "CA Local (${tlsMaterials.caFingerprintSha256.take(23)}...) pronta para IP $lanIp.")
 
-        val tokenManager = TokenManager(configStore.getOrCreateTokenSecret())
+        val tokenManager = TokenManager(cfgStore.getOrCreateTokenSecret())
         val staticAssets = StaticAssetProvider { rawPath -> loadWebAsset(rawPath) }
-        val vaultKeyManager = VaultKeyManager(configStore.getOrCreateVaultSalt())
+        val vaultKeyManager = VaultKeyManager(cfgStore.getOrCreateVaultSalt())
         val authCoordinator = MasterAuthCoordinator(
             vaultKeyManager = vaultKeyManager,
-            loadPasswordHash = { configStore.getPasswordHash() },
-            savePasswordHashIfAbsent = { hash -> configStore.setPasswordHashIfAbsent(hash) }
+            loadPasswordHash = { cfgStore.getPasswordHash() },
+            savePasswordHashIfAbsent = { hash -> cfgStore.setPasswordHashIfAbsent(hash) }
         )
         val vaultRepo = VaultRepository(
             vaultRoot = File(filesDir, "vault"),
             keyManager = vaultKeyManager,
-            quotaBytes = configStore.getVaultQuotaBytes(),
+            quotaBytes = cfgStore.getVaultQuotaBytes(),
             minFreeDiskReserveBytes = RESERVE_INTERNAL_FREE_BYTES,
-            onQuotaChanged = { updated -> configStore.saveVaultQuotaBytes(updated) }
+            onQuotaChanged = { updated -> cfgStore.saveVaultQuotaBytes(updated) }
         )
         val davHandler = WebDavHandler(
             vault = vaultRepo,
@@ -304,14 +385,14 @@ class CelpointForegroundService : LifecycleService() {
             override val telemetryFlow: StateFlow<SystemTelemetrySnapshot?> = telemetryState
 
             override fun updateChargePolicy(policy: ChargePolicyConfig): ChargePolicyConfig {
-                configStore.saveChargePolicy(policy)
+                cfgStore.saveChargePolicy(policy)
                 eventBus.emit(CelpointEvent.ChargePolicyUpdated(policy))
                 evalTriggerChannel.trySend(Unit)
                 return policy
             }
 
             override fun probeRoot(): RootStatus {
-                val res = chargeController.refreshRootStatus()
+                val res = chgCtrl.refreshRootStatus()
                 logger.info("Root", "Nova sondagem: driver=${res.detectedDriver ?: "nenhum"}")
                 return res
             }
@@ -342,9 +423,8 @@ class CelpointForegroundService : LifecycleService() {
             override val staticAssetProvider: StaticAssetProvider = staticAssets
             override val vaultRepository: VaultRepository = vaultRepo
             override val webDavHandler: WebDavHandler = davHandler
-            override val cameraController: CameraFeatureController = this@CelpointForegroundService.cameraController
-            override val cameraEventFlow: Flow<CameraEventRecord> =
-                this@CelpointForegroundService.cameraController.cameraEventFlow
+            override val cameraController: CameraFeatureController = camCtrl
+            override val cameraEventFlow: Flow<CameraEventRecord> = camCtrl.cameraEventFlow
 
             override fun unlockVault(password: String): Boolean =
                 unlockVaultWithRateLimit(password, "local") == AuthOutcome.SUCCESS
@@ -358,27 +438,33 @@ class CelpointForegroundService : LifecycleService() {
                 logger.error("Server", "Erro interno no endpoint: ${err.message}")
             }
         }
-        serverDeps = deps
 
-        val httpPort = configStore.getHttpPort()
-        val httpsPort = configStore.getHttpsPort()
-        server = CelpointEmbeddedServer(
-            deps = deps,
-            tlsMaterials = tlsMaterials,
-            httpPort = httpPort,
-            httpsPort = httpsPort
-        ).also { it.start() }
+        val httpPort = cfgStore.getHttpPort()
+        val httpsPort = cfgStore.getHttpsPort()
+        activeHttpsPort = httpsPort
 
-        mdnsBroadcaster = MdnsBroadcaster(this, logger).also { it.register(httpsPort) }
-        cameraController.startIfEnabled()
+        synchronized(serverLifecycleLock) {
+            if (serviceDestroyed) return
+            val startedServer = CelpointEmbeddedServer(
+                deps = deps,
+                tlsMaterials = tlsMaterials,
+                httpPort = httpPort,
+                httpsPort = httpsPort
+            ).also { it.start() }
+            val broadcaster = MdnsBroadcaster(this, logger).also { it.register(httpsPort) }
+            server = startedServer
+            mdnsBroadcaster = broadcaster
+            serverDeps = deps
+        }
+
+        camCtrl.startIfEnabled()
         evaluatePowerAndThermal()
-        latestCameraStatus = runCatching { cameraController.getStatus() }.getOrNull()
+        latestCameraStatus = runCatching { camCtrl.getStatus() }.getOrNull()
         logger.info("Server", "Servidor ativo em https://$lanIp:$httpsPort (CA em http://$lanIp:$httpPort/ca.crt)")
         updateNotification("Ativo: https://$lanIp:$httpsPort")
     }
 
-    @Synchronized
-    private fun elevateForegroundTypeWithCamera(): Boolean {
+    private fun elevateForegroundTypeWithCamera(): Boolean = synchronized(fgsLock) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             cameraFgsElevated = true
             return true
@@ -397,7 +483,7 @@ class CelpointForegroundService : LifecycleService() {
             ServiceCompat.startForeground(
                 this,
                 NOTIFICATION_ID,
-                buildNotification("Ativo (+ Câmera): https://$activeLanIp:${configStore.getHttpsPort()}"),
+                buildNotification("Ativo (+ Câmera): https://$activeLanIp:$activeHttpsPort"),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
             )
             cameraFgsElevated = true
@@ -435,55 +521,74 @@ class CelpointForegroundService : LifecycleService() {
         runCatching { cm.registerNetworkCallback(request, cb) }
     }
 
-    @Synchronized
     private fun rotateServerForNewIp(newIp: String) {
-        if (newIp == activeLanIp) return
-        val deps = serverDeps ?: return
-        logger.info("Rede", "IP LAN alterado ($activeLanIp -> $newIp); atualizando certificado TLS...")
-        activeLanIp = newIp
+        synchronized(serverLifecycleLock) {
+            if (serviceDestroyed || newIp == activeLanIp) return
+            val deps = serverDeps ?: return
+            val cfgStore = configStore ?: return
+            logger.info("Rede", "IP LAN alterado ($activeLanIp -> $newIp); atualizando certificado TLS...")
+            activeLanIp = newIp
 
-        val tlsMaterials = LocalCaGenerator.generateOrLoadMaterials(
-            storageDir = File(filesDir, "tls"),
-            lanIp = newIp,
-            hostname = "celpoint.local",
-            storePassword = configStore.getOrCreateKeystorePassword()
-        )
-        caFingerprintSha256 = tlsMaterials.caFingerprintSha256
+            val tlsMaterials = runCatching {
+                LocalCaGenerator.generateOrLoadMaterials(
+                    storageDir = File(filesDir, "tls"),
+                    lanIp = newIp,
+                    hostname = "celpoint.local",
+                    storePassword = cfgStore.getOrCreateKeystorePassword()
+                )
+            }.onFailure { err ->
+                logger.error("Rede", "Falha ao regenerar TLS para novo IP $newIp: ${err.message}")
+            }.getOrNull() ?: return
+            caFingerprintSha256 = tlsMaterials.caFingerprintSha256
 
-        mdnsBroadcaster?.unregister()
-        server?.stop()
+            runCatching { mdnsBroadcaster?.unregister() }
+            mdnsBroadcaster = null
+            runCatching { server?.stop() }
+            server = null
 
-        val httpPort = configStore.getHttpPort()
-        val httpsPort = configStore.getHttpsPort()
-        server = CelpointEmbeddedServer(deps, tlsMaterials, httpPort, httpsPort).also { it.start() }
-        mdnsBroadcaster = MdnsBroadcaster(this, logger).also { it.register(httpsPort) }
-        evalTriggerChannel.trySend(Unit)
-        updateNotification("Ativo: https://$newIp:$httpsPort")
+            val httpPort = cfgStore.getHttpPort()
+            val httpsPort = cfgStore.getHttpsPort()
+            activeHttpsPort = httpsPort
+            runCatching {
+                val restarted = CelpointEmbeddedServer(deps, tlsMaterials, httpPort, httpsPort).also { it.start() }
+                server = restarted
+                mdnsBroadcaster = MdnsBroadcaster(this, logger).also { it.register(httpsPort) }
+                evalTriggerChannel.trySend(Unit)
+                updateNotification("Ativo: https://$newIp:$httpsPort")
+            }.onFailure { err ->
+                logger.error("Rede", "Falha ao reiniciar servidor em $newIp:$httpsPort: ${err.message}")
+            }
+        }
     }
 
     private fun evaluatePowerAndThermal() {
-        val sample = telemetryCollector.sampleBattery()
-        val policy = configStore.getChargePolicy()
-        val extPower = sysfsDriver.readExternalPowerOnline()
-        lastChargeState = chargeController.evaluate(
+        val telCollector = telemetryCollector ?: return
+        val cfgStore = configStore ?: return
+        val sysDriver = sysfsDriver ?: return
+        val chgCtrl = chargeController ?: return
+        val thGuard = thermalGuard ?: return
+        val sample = telCollector.sampleBattery()
+        val policy = cfgStore.getChargePolicy()
+        val extPower = sysDriver.readExternalPowerOnline()
+        lastChargeState = chgCtrl.evaluate(
             levelPercent = sample.levelPercent,
             isPlugged = sample.isPlugged,
             policy = policy,
             externalPowerOnline = extPower
         )
-        lastThermalLevel = thermalGuard.evaluate(sample.temperatureC)
-        cameraController.onThermalLevelUpdated(lastThermalLevel)
+        lastThermalLevel = thGuard.evaluate(sample.temperatureC)
+        cameraController?.onThermalLevelUpdated(lastThermalLevel)
         if (lastThermalLevel == ThermalLevel.CRITICAL) {
-            chargeController.forcePauseForThermal(sample.levelPercent)
+            chgCtrl.forcePauseForThermal(sample.levelPercent)
         }
-        val snap = telemetryCollector.collectSnapshot(
-            httpsPort = configStore.getHttpsPort(),
+        val snap = telCollector.collectSnapshot(
+            httpsPort = cfgStore.getHttpsPort(),
             serviceStartedAtMs = serviceStartedAtMs,
             batterySample = sample,
             chargeState = lastChargeState,
             thermalLevel = lastThermalLevel,
             chargePolicy = policy,
-            rootStatus = chargeController.currentRootStatus()
+            rootStatus = chgCtrl.currentRootStatus()
         )
         latestSnapshot = snap
         telemetryState.value = snap

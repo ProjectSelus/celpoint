@@ -37,6 +37,7 @@ import com.celpoint.feature.camera.MotionMask
 import com.celpoint.feature.camera.RecordingStateMachine
 import com.celpoint.feature.camera.RtspTcpServer
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -74,16 +75,51 @@ object YuvFrameHelper {
         semiPlanar: Boolean,
         out: ByteArray
     ): Int {
-        val effStride = stride.coerceAtLeast(dstW)
-        val effSlice = sliceHeight.coerceAtLeast(dstH)
-        val srcW = image.width
-        val srcH = image.height
         val yP = image.planes[0]
         val uP = image.planes[1]
         val vP = image.planes[2]
-        val yBuf = yP.buffer; val yRs = yP.rowStride; val yPs = yP.pixelStride
-        val uBuf = uP.buffer; val uRs = uP.rowStride; val uPs = uP.pixelStride
-        val vBuf = vP.buffer; val vRs = vP.rowStride; val vPs = vP.pixelStride
+        return fillYuv420PlanesWithStride(
+            srcW = image.width,
+            srcH = image.height,
+            yBuf = yP.buffer,
+            yRs = yP.rowStride,
+            yPs = yP.pixelStride,
+            uBuf = uP.buffer,
+            uRs = uP.rowStride,
+            uPs = uP.pixelStride,
+            vBuf = vP.buffer,
+            vRs = vP.rowStride,
+            vPs = vP.pixelStride,
+            dstW = dstW,
+            dstH = dstH,
+            stride = stride,
+            sliceHeight = sliceHeight,
+            semiPlanar = semiPlanar,
+            out = out
+        )
+    }
+
+    fun fillYuv420PlanesWithStride(
+        srcW: Int,
+        srcH: Int,
+        yBuf: ByteBuffer,
+        yRs: Int,
+        yPs: Int,
+        uBuf: ByteBuffer,
+        uRs: Int,
+        uPs: Int,
+        vBuf: ByteBuffer,
+        vRs: Int,
+        vPs: Int,
+        dstW: Int,
+        dstH: Int,
+        stride: Int,
+        sliceHeight: Int,
+        semiPlanar: Boolean,
+        out: ByteArray
+    ): Int {
+        val effStride = stride.coerceAtLeast(dstW)
+        val effSlice = sliceHeight.coerceAtLeast(dstH)
 
         for (j in 0 until dstH) {
             val sy = (j.toLong() * srcH / dstH).toInt().coerceIn(0, srcH - 1)
@@ -133,6 +169,41 @@ object YuvFrameHelper {
         }
     }
 
+    fun mapRotatedSourceCoord(
+        dstX: Int,
+        dstY: Int,
+        dstW: Int,
+        dstH: Int,
+        srcW: Int,
+        srcH: Int,
+        rotationDegrees: Int
+    ): Pair<Int, Int> {
+        val rot = ((rotationDegrees % 360) + 360) % 360
+        val (sxRaw, syRaw) = when (rot) {
+            90 -> {
+                val sx = (dstY.toLong() * srcW / dstH).toInt()
+                val sy = srcH - 1 - (dstX.toLong() * srcH / dstW).toInt()
+                sx to sy
+            }
+            180 -> {
+                val sx = srcW - 1 - (dstX.toLong() * srcW / dstW).toInt()
+                val sy = srcH - 1 - (dstY.toLong() * srcH / dstH).toInt()
+                sx to sy
+            }
+            270 -> {
+                val sx = srcW - 1 - (dstY.toLong() * srcW / dstH).toInt()
+                val sy = (dstX.toLong() * srcH / dstW).toInt()
+                sx to sy
+            }
+            else -> {
+                val sx = (dstX.toLong() * srcW / dstW).toInt()
+                val sy = (dstY.toLong() * srcH / dstH).toInt()
+                sx to sy
+            }
+        }
+        return sxRaw.coerceIn(0, srcW - 1) to syRaw.coerceIn(0, srcH - 1)
+    }
+
     /**
      * Helper puro para testes unitários de layout/stride YUV.
      */
@@ -180,7 +251,12 @@ object YuvFrameHelper {
         }
     }
 
-    fun toArgbScaled(image: ImageProxy, dstW: Int, dstH: Int): IntArray {
+    fun toArgbScaled(
+        image: ImageProxy,
+        dstW: Int,
+        dstH: Int,
+        rotationDegrees: Int = 0
+    ): IntArray {
         val srcW = image.width
         val srcH = image.height
         val yP = image.planes[0]
@@ -193,16 +269,13 @@ object YuvFrameHelper {
         val out = IntArray(dstW * dstH)
         var pos = 0
         for (y in 0 until dstH) {
-            val sy = (y * srcH) / dstH
-            val yBase = sy * yRs
-            val cBaseU = (sy ushr 1) * uRs
-            val cBaseV = (sy ushr 1) * vRs
             for (x in 0 until dstW) {
-                val sx = (x * srcW) / dstW
-                val yVal = yBuf.get(yBase + sx * yPs).toInt() and 0xFF
+                val (sx, sy) = mapRotatedSourceCoord(x, y, dstW, dstH, srcW, srcH, rotationDegrees)
+                val yVal = yBuf.get(sy * yRs + sx * yPs).toInt() and 0xFF
+                val cy = sy ushr 1
                 val cx = sx ushr 1
-                val uVal = (uBuf.get(cBaseU + cx * uPs).toInt() and 0xFF) - 128
-                val vVal = (vBuf.get(cBaseV + cx * vPs).toInt() and 0xFF) - 128
+                val uVal = (uBuf.get(cy * uRs + cx * uPs).toInt() and 0xFF) - 128
+                val vVal = (vBuf.get(cy * vRs + cx * vPs).toInt() and 0xFF) - 128
                 val r = (yVal + (1.370705f * vVal)).toInt().coerceIn(0, 255)
                 val g = (yVal - (0.337633f * uVal) - (0.698001f * vVal)).toInt().coerceIn(0, 255)
                 val b = (yVal + (1.732446f * uVal)).toInt().coerceIn(0, 255)
@@ -293,10 +366,15 @@ class AndroidCameraEngine(
     private var preBufferRing = H264PreBufferRing(maxDurationUs = 6_000_000L)
     private var reusableNv21: ByteArray? = null
 
+    @Volatile
     private var cameraProvider: ProcessCameraProvider? = null
+
+    @Volatile
     private var boundCamera: Camera? = null
+
     private var liveEncoder: LiveH264Encoder? = null
     private var timelapseWriter: TimelapseMp4Writer? = null
+    private val bindGeneration = AtomicLong(0L)
 
     @Volatile
     private var activeClipMuxer: ClipMuxerSession? = null
@@ -383,10 +461,14 @@ class AndroidCameraEngine(
             override fun startEventClip(reason: String) {
                 val cfg = config
                 if (!mediaRepo.hasRoomForNewRecording(cfg.storageCapBytes)) {
+                    pendingEventMeta = null
                     onLog("WARN", "Armazenamento da camera cheio; alerta enviado, mas clipe MP4 descartado.")
                     return
                 }
-                val enc = liveEncoder ?: return
+                val enc = liveEncoder ?: run {
+                    pendingEventMeta = null
+                    return
+                }
                 val now = System.currentTimeMillis()
                 val seq = eventSeq.incrementAndGet()
                 val clipName = "clip_${now}_${seq}.mp4"
@@ -396,13 +478,20 @@ class AndroidCameraEngine(
                 } else {
                     H264PreBufferRing.Snapshot(null, null, emptyList())
                 }
-                activeClipMuxer = ClipMuxerSession(
-                    finalFile = finalFile,
-                    width = enc.width,
-                    height = enc.height,
-                    rotationDegrees = lastRotationDegrees,
-                    preBuffer = preSnap
-                )
+                val session = runCatching {
+                    ClipMuxerSession(
+                        finalFile = finalFile,
+                        width = enc.width,
+                        height = enc.height,
+                        rotationDegrees = lastRotationDegrees,
+                        preBuffer = preSnap
+                    )
+                }.getOrElse { err ->
+                    pendingEventMeta = null
+                    onLog("WARN", "Falha ao abrir clipe MP4: ${err.message}")
+                    return
+                }
+                activeClipMuxer = session
             }
 
             override fun stopEventClip() {
@@ -411,16 +500,23 @@ class AndroidCameraEngine(
                     return
                 }
                 activeClipMuxer = null
-                val (file, durSec) = muxer.finish()
                 val meta = pendingEventMeta
                 pendingEventMeta = null
+                val finishResult = runCatching { muxer.finish() }
+                    .onFailure { err -> onLog("WARN", "Falha ao finalizar clipe MP4: ${err.message}") }
+                    .getOrNull() ?: return
+                val (file, durSec) = finishResult
                 if (file != null && meta != null) {
-                    val updated = mediaRepo.updateEventClip(
-                        eventId = meta.id,
-                        clipFilename = file.name,
-                        durationSec = durSec,
-                        sizeBytes = file.length()
-                    )
+                    val updated = runCatching {
+                        mediaRepo.updateEventClip(
+                            eventId = meta.id,
+                            clipFilename = file.name,
+                            durationSec = durSec,
+                            sizeBytes = file.length()
+                        )
+                    }.onFailure { err ->
+                        onLog("WARN", "Falha ao atualizar metadados do clipe: ${err.message}")
+                    }.getOrNull()
                     if (updated != null) {
                         onEventUpdated(updated)
                     }
@@ -448,15 +544,21 @@ class AndroidCameraEngine(
     }
 
     /**
-     * Fecha gravadores ativos de forma segura antes de alternar o diretório raiz de armazenamento.
+     * Fecha gravadores ativos e troca o diretório raiz de armazenamento atomicamente sob `pipelineLock`.
      */
-    fun flushActiveWritersForStorageSwitch() {
+    fun switchStorageRoot(updateRoot: () -> Unit) {
         synchronized(pipelineLock) {
-            timelapseWriter?.close()
+            runCatching { timelapseWriter?.close() }
             timelapseWriter = null
             if (activeClipMuxer != null) {
-                recordingFsm.updateEnvironment(active = false, armed = armed, thermalLevel = thermalLevel)
+                runCatching {
+                    recordingFsm.updateEnvironment(active = false, armed = armed, thermalLevel = thermalLevel)
+                }
+                runCatching { activeClipMuxer?.finish() }
+                activeClipMuxer = null
             }
+            pendingEventMeta = null
+            updateRoot()
         }
     }
 
@@ -488,15 +590,20 @@ class AndroidCameraEngine(
     fun updateArmAndThermal(armed: Boolean, thermalLevel: ThermalLevel) {
         var unbindForThermal = false
         var rebindAfterThermal = false
+        var unbindGen = 0L
+        var encToRelease: LiveH264Encoder? = null
+        val cfgToBind: CameraConfig
         synchronized(pipelineLock) {
             val prevThermal = this.thermalLevel
             this.armed = armed
             this.thermalLevel = thermalLevel
+            cfgToBind = config
             recordingFsm.updateEnvironment(active = active, armed = armed, thermalLevel = thermalLevel)
             if (active && thermalLevel == ThermalLevel.CRITICAL && cameraBoundForThermal) {
                 unbindForThermal = true
                 cameraBoundForThermal = false
-                liveEncoder?.release()
+                unbindGen = bindGeneration.incrementAndGet()
+                encToRelease = liveEncoder
                 liveEncoder = null
                 preBufferRing.clear()
             } else if (active && prevThermal == ThermalLevel.CRITICAL &&
@@ -506,15 +613,22 @@ class AndroidCameraEngine(
                 cameraBoundForThermal = true
             }
         }
+        // Release encoder outside pipelineLock to prevent AB/BA lock inversion
+        encToRelease?.let { runCatching { it.release() } }
         if (unbindForThermal) {
             onLog("WARN", "Alerta termico critico: pausando hardware CameraX temporariamente.")
+            rtspServerProvider().let {
+                it.disconnectClient()
+                it.resetParameterSets()
+            }
             ContextCompat.getMainExecutor(context).execute {
+                if (bindGeneration.get() != unbindGen) return@execute
                 runCatching { cameraProvider?.unbindAll() }
                 boundCamera = null
             }
         } else if (rebindAfterThermal) {
             onLog("INFO", "Temperatura normalizada: retomando CameraX.")
-            startEncoderAndBindAsync(config)
+            startEncoderAndBindAsync(cfgToBind)
         }
     }
 
@@ -551,6 +665,11 @@ class AndroidCameraEngine(
         return startEncoderAndBindAsync(initialConfig)
     }
 
+    private fun submitAnalysisTask(task: () -> Unit) {
+        if (analysisExec.isShutdown) return
+        runCatching { analysisExec.execute(task) }
+    }
+
     private fun startEncoderAndBindAsync(cfg: CameraConfig): Boolean {
         val (encW, encH) = if (cfg.resolution == "1080p") 1920 to 1080 else 1280 to 720
         val enc = LiveH264Encoder(
@@ -559,6 +678,11 @@ class AndroidCameraEngine(
             fps = 12,
             bitrate = if (cfg.resolution == "1080p") 2_200_000 else 1_400_000,
             onNal = { nal, ptsUs, isKey ->
+                if (nal.isNotEmpty()) {
+                    val nalType = nal[0].toInt() and 0x1F
+                    if (nalType == 7) lastSps = nal.copyOf()
+                    else if (nalType == 8) lastPps = nal.copyOf()
+                }
                 synchronized(pipelineLock) {
                     preBufferRing.push(nal, ptsUs, isKey)
                     activeClipMuxer?.writeSample(nal, ptsUs, isKey)
@@ -576,44 +700,77 @@ class AndroidCameraEngine(
             }
         )
         runCatching { enc.start() }.onFailure { err ->
-            synchronized(pipelineLock) { active = false; cameraBoundForThermal = false }
+            val oldEnc: LiveH264Encoder?
+            synchronized(pipelineLock) {
+                oldEnc = liveEncoder
+                liveEncoder = null
+                active = false
+                cameraBoundForThermal = false
+                bindGeneration.incrementAndGet()
+            }
+            oldEnc?.let { runCatching { it.release() } }
+            runCatching { enc.release() }
             onLog("ERROR", "Falha ao iniciar encoder H.264: ${err.message}")
             return false
         }
+        val gen: Long
+        val oldEnc: LiveH264Encoder?
+        val stillActive: Boolean
         synchronized(pipelineLock) {
             if (!active || thermalLevel == ThermalLevel.CRITICAL) {
-                enc.release()
-                return active
+                oldEnc = enc
+                stillActive = active
+                gen = -1L
+            } else {
+                oldEnc = liveEncoder
+                liveEncoder = enc
+                stillActive = true
+                gen = bindGeneration.incrementAndGet()
             }
-            liveEncoder?.release()
-            liveEncoder = enc
         }
+        oldEnc?.let { runCatching { it.release() } }
+        if (gen < 0L) return stillActive
 
+        val targetLens = cfg.cameraLens
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener({
-            val shouldBind = synchronized(pipelineLock) { active && cameraBoundForThermal }
-            if (!shouldBind) return@addListener
+            if (!active || !cameraBoundForThermal || bindGeneration.get() != gen) return@addListener
             runCatching {
                 val provider = future.get()
-                synchronized(pipelineLock) {
-                    if (!active || !cameraBoundForThermal) return@addListener
-                    cameraProvider = provider
-                    bindCameraUseCases(provider, encW, encH)
-                    recordingFsm.updateEnvironment(active = true, armed = this.armed, thermalLevel = this.thermalLevel)
+                if (!active || !cameraBoundForThermal || bindGeneration.get() != gen) return@addListener
+                cameraProvider = provider
+                bindCameraUseCases(provider, encW, encH, targetLens, gen)
+                submitAnalysisTask {
+                    synchronized(pipelineLock) {
+                        if (active && cameraBoundForThermal && bindGeneration.get() == gen) {
+                            recordingFsm.updateEnvironment(
+                                active = true,
+                                armed = this.armed,
+                                thermalLevel = this.thermalLevel
+                            )
+                        }
+                    }
                 }
                 onLog("INFO", "Camera Sentinela iniciada (${encW}x${encH}).")
             }.onFailure { err ->
                 onLog("ERROR", "Falha ao vincular CameraX: ${err.message}")
-                analysisExec.execute { stop() }
+                submitAnalysisTask { stop() }
             }
         }, ContextCompat.getMainExecutor(context))
         return true
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
-    private fun bindCameraUseCases(provider: ProcessCameraProvider, targetW: Int, targetH: Int) {
+    private fun bindCameraUseCases(
+        provider: ProcessCameraProvider,
+        targetW: Int,
+        targetH: Int,
+        cameraLens: String,
+        gen: Long
+    ) {
+        if (!active || !cameraBoundForThermal || bindGeneration.get() != gen) return
         provider.unbindAll()
-        val selector = if (config.cameraLens == "front") {
+        val selector = if (cameraLens == "front") {
             CameraSelector.DEFAULT_FRONT_CAMERA
         } else {
             CameraSelector.DEFAULT_BACK_CAMERA
@@ -652,13 +809,18 @@ class AndroidCameraEngine(
         val cam = provider.bindToLifecycle(lifecycleOwner, selector, analysis)
         boundCamera = cam
         cam.cameraInfo.cameraState.observe(lifecycleOwner) { st ->
-            if (st.type == CameraState.Type.CLOSED && st.error != null && active && cameraBoundForThermal) {
+            if (st.type == CameraState.Type.CLOSED &&
+                st.error != null &&
+                active &&
+                cameraBoundForThermal &&
+                bindGeneration.get() == gen
+            ) {
                 val now = System.currentTimeMillis()
                 if (now - lastCameraRecoveryAtMs >= 10_000L) {
                     lastCameraRecoveryAtMs = now
                     onLog("WARN", "CameraX interrompida pelo SO (${st.error?.code}); tentando recuperar...")
-                    analysisExec.execute {
-                        if (active && cameraBoundForThermal) {
+                    submitAnalysisTask {
+                        if (active && cameraBoundForThermal && bindGeneration.get() == gen) {
                             startEncoderAndBindAsync(config)
                         }
                     }
@@ -669,16 +831,21 @@ class AndroidCameraEngine(
     }
 
     fun stop() {
+        val encToRelease: LiveH264Encoder?
+        val unbindGen: Long
         synchronized(pipelineLock) {
             active = false
             cameraBoundForThermal = false
-            recordingFsm.updateEnvironment(active = false, armed = armed, thermalLevel = thermalLevel)
-            timelapseWriter?.close()
+            unbindGen = bindGeneration.incrementAndGet()
+            runCatching {
+                recordingFsm.updateEnvironment(active = false, armed = armed, thermalLevel = thermalLevel)
+            }
+            runCatching { timelapseWriter?.close() }
             timelapseWriter = null
-            activeClipMuxer?.finish()
+            runCatching { activeClipMuxer?.finish() }
             activeClipMuxer = null
             pendingEventMeta = null
-            liveEncoder?.release()
+            encToRelease = liveEncoder
             liveEncoder = null
             preBufferRing.clear()
             lastSnapshotJpeg = null
@@ -686,7 +853,9 @@ class AndroidCameraEngine(
             lastPps = null
             reusableNv21 = null
         }
+        encToRelease?.let { runCatching { it.release() } }
         ContextCompat.getMainExecutor(context).execute {
+            if (bindGeneration.get() != unbindGen) return@execute
             runCatching { cameraProvider?.unbindAll() }
             boundCamera = null
         }
@@ -774,7 +943,7 @@ class AndroidCameraEngine(
             lastAiCheckAtMs = now
             val reqW = tflite.requiredWidth()
             val reqH = tflite.requiredHeight()
-            val argb = YuvFrameHelper.toArgbScaled(image, reqW, reqH)
+            val argb = YuvFrameHelper.toArgbScaled(image, reqW, reqH, lastRotationDegrees)
             val detections = tflite.classifyRgb(argb, reqW, reqH, cfg.edgeAiMinConfidence)
             val allowed = detections.filter { it.label in cfg.edgeAiLabels }
             if (allowed.isEmpty()) {
@@ -833,6 +1002,9 @@ class AndroidCameraEngine(
         }
 
         recordingFsm.onTriggerDetected(eventType)
+        if (wasIdle && activeClipMuxer == null) {
+            pendingEventMeta = null
+        }
     }
 
     private fun enforceRetentionLocked(cfg: CameraConfig) {

@@ -407,7 +407,7 @@ export const CameraSentinelPage: React.FC<CameraSentinelPageProps> = ({
         timelapseRetentionDays: parseIntBounded(numDrafts.timelapseRetentionDays, "Retenção Timelapse", 1, 90),
         eventRetentionDays: parseIntBounded(numDrafts.eventRetentionDays, "Retenção Eventos", 1, 180),
         presenceGraceSec: parseIntBounded(numDrafts.presenceGraceSec, "Carência de presença", 0, 3600),
-        alertCooldownSec: parseIntBounded(numDrafts.alertCooldownSec, "Cooldown de alertas", 0, 3600),
+        alertCooldownSec: parseIntBounded(numDrafts.alertCooldownSec, "Cooldown de alertas", 5, 3600),
         rtspPort: parseIntBounded(numDrafts.rtspPort, "Porta RTSP", 1024, 65535)
       };
       const updated = await client.updateCameraConfig(token, nextConfig);
@@ -1105,7 +1105,7 @@ export const CameraSentinelPage: React.FC<CameraSentinelPageProps> = ({
                 <span className="text-inkMuted">Cooldown Alertas (s)</span>
                 <input
                   type="number"
-                  min={0}
+                  min={5}
                   max={3600}
                   className="cp-input"
                   value={numDrafts.alertCooldownSec}

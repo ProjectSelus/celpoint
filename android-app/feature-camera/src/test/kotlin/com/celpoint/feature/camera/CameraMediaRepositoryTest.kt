@@ -174,4 +174,153 @@ class CameraMediaRepositoryTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun deleteMediaPreservesSiblingReferenceUntilBothFilesAreRemoved() {
+        val tempRoot = Files.createTempDirectory("celpoint-cam-sibling").toFile()
+        try {
+            val repo = CameraMediaRepository(tempRoot, minFreeDiskReserveBytes = 0L)
+            File(repo.clipsDir(), "clip_both.mp4").writeBytes(ByteArray(1024))
+            repo.writeSnapshot("snap_both.jpg", ByteArray(256))
+            repo.recordEvent(
+                CameraEventRecord(
+                    id = "ev-both",
+                    timestampMs = System.currentTimeMillis(),
+                    type = "PERSON",
+                    clipFilename = "clip_both.mp4",
+                    snapshotFilename = "snap_both.jpg",
+                    durationSec = 12,
+                    sizeBytes = 1024L
+                )
+            )
+
+            // Deleting clip keeps event with cleared clip fields and intact snapshot
+            assertTrue(repo.deleteMedia("clip", "clip_both.mp4"))
+            val afterClipDelete = repo.listEvents()
+            assertEquals(1, afterClipDelete.size)
+            assertEquals(null, afterClipDelete.first().clipFilename)
+            assertEquals(0, afterClipDelete.first().durationSec)
+            assertEquals(0L, afterClipDelete.first().sizeBytes)
+            assertEquals("snap_both.jpg", afterClipDelete.first().snapshotFilename)
+
+            // Deleting remaining snapshot removes event completely
+            assertTrue(repo.deleteMedia("snapshot", "snap_both.jpg"))
+            assertEquals(0, repo.listEvents().size)
+
+            // Vice versa: deleting snapshot first preserves clip
+            File(repo.clipsDir(), "clip_both2.mp4").writeBytes(ByteArray(512))
+            repo.writeSnapshot("snap_both2.jpg", ByteArray(128))
+            repo.recordEvent(
+                CameraEventRecord(
+                    id = "ev-both2",
+                    timestampMs = System.currentTimeMillis(),
+                    type = "PET",
+                    clipFilename = "clip_both2.mp4",
+                    snapshotFilename = "snap_both2.jpg",
+                    durationSec = 6,
+                    sizeBytes = 512L
+                )
+            )
+            assertTrue(repo.deleteMedia("snapshot", "snap_both2.jpg"))
+            val afterSnapDelete = repo.listEvents()
+            assertEquals(1, afterSnapDelete.size)
+            assertEquals("clip_both2.mp4", afterSnapDelete.first().clipFilename)
+            assertEquals(null, afterSnapDelete.first().snapshotFilename)
+            assertTrue(repo.deleteMedia("clip", "clip_both2.mp4"))
+            assertEquals(0, repo.listEvents().size)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun hasRoomForNewRecordingRespectsReserveAndQuotaBoundaries() {
+        val tempRoot = Files.createTempDirectory("celpoint-cam-reserve").toFile()
+        var freeSpace = 0L
+        try {
+            val reserve = 1_000L
+            val cap = 500L
+            val repo = CameraMediaRepository(
+                initialRoot = tempRoot,
+                minFreeDiskReserveBytes = reserve,
+                freeSpaceProvider = { freeSpace }
+            )
+
+            File(repo.clipsDir(), "clip_fill.mp4").writeBytes(ByteArray(500))
+
+            // free == 0 -> false
+            freeSpace = 0L
+            assertFalse(repo.hasRoomForNewRecording(cap))
+
+            // free < reserve -> false
+            freeSpace = reserve - 1L
+            assertFalse(repo.hasRoomForNewRecording(cap))
+
+            // free == reserve and used == cap -> true (aligned with enforceRetention)
+            freeSpace = reserve
+            assertTrue(repo.hasRoomForNewRecording(cap))
+
+            // free > reserve and used > cap -> false
+            freeSpace = reserve + 500L
+            assertFalse(repo.hasRoomForNewRecording(499L))
+
+            // cap <= 0 -> false
+            assertFalse(repo.hasRoomForNewRecording(0L))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun corruptedEventsJsonIsQuarantinedBeforeNewWrites() {
+        val tempRoot = Files.createTempDirectory("celpoint-cam-corrupt").toFile()
+        val now = 123_456_789L
+        try {
+            val repo = CameraMediaRepository(tempRoot, minFreeDiskReserveBytes = 0L) { now }
+            val eventsFile = File(tempRoot, "events.json")
+            eventsFile.writeText("{invalid json")
+
+            assertEquals(emptyList<CameraEventRecord>(), repo.listEvents())
+            val backup = File(tempRoot, "events.json.corrupt.$now")
+            assertTrue(backup.exists())
+            assertEquals("{invalid json", backup.readText())
+
+            val fresh = CameraEventRecord(id = "ev-new", timestampMs = now, type = "MOTION")
+            repo.recordEvent(fresh)
+            assertEquals(listOf(fresh), repo.listEvents())
+            assertTrue(backup.exists())
+            assertEquals("{invalid json", backup.readText())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun updateStorageRootSwitchesAndIsolatesDirectories() {
+        val rootA = Files.createTempDirectory("celpoint-cam-root-a").toFile()
+        val rootB = Files.createTempDirectory("celpoint-cam-root-b").toFile()
+        try {
+            val repo = CameraMediaRepository(rootA, minFreeDiskReserveBytes = 0L)
+            repo.recordEvent(CameraEventRecord(id = "ev-a", timestampMs = 1000L, type = "PERSON"))
+            repo.writeSnapshot("snap_a.jpg", ByteArray(64))
+
+            repo.updateStorageRoot(rootB)
+            assertEquals(rootB.absolutePath, repo.activeRootPath())
+            assertTrue(File(rootB, "clips").isDirectory)
+            assertTrue(File(rootB, "timelapse").isDirectory)
+            assertTrue(File(rootB, "snapshots").isDirectory)
+            assertEquals(0, repo.listEvents().size)
+            assertEquals(0, repo.listMedia().size)
+
+            repo.recordEvent(CameraEventRecord(id = "ev-b", timestampMs = 2000L, type = "CAR"))
+            assertEquals(listOf("ev-b"), repo.listEvents().map { it.id })
+
+            repo.updateStorageRoot(rootA)
+            assertEquals(listOf("ev-a"), repo.listEvents().map { it.id })
+            assertEquals(1, repo.listMedia("snapshot").size)
+        } finally {
+            rootA.deleteRecursively()
+            rootB.deleteRecursively()
+        }
+    }
 }

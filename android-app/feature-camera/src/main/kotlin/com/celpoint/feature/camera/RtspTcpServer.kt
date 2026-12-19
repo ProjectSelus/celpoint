@@ -13,7 +13,10 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.Collections
+import java.util.LinkedHashMap
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -21,29 +24,30 @@ import java.util.concurrent.atomic.AtomicInteger
  * Servidor RTSP enxuto em Kotlin/JVM puro com RTP-over-TCP interleaved (RFC 2326 + RFC 6184).
  *
  * Endurecido na auditoria Goldfish:
- * - Fila limitada por sessão + thread emissora dedicada (um cliente travado NUNCA bloqueia a câmera)
- * - Suporte a pacotes binários RTCP interleaved (`$`) no stream TCP durante PLAY sem corromper parser ASCII
- * - Sobrevive a timeouts ociosos no loop de controle durante PLAY (`ffplay`/`mpv` sem `GET_PARAMETER`)
- * - `reuseAddress = true`, `sessionId` aleatório, rate limit anti-brute-force e `disconnectClient()`
+ * - Estado de reprodução isolado por `ClientSession` (`DESCRIBE` não sequestra stream ativo)
+ * - Máquina de estados estrita: `SETUP` exige `Transport: RTP/AVP/TCP` unicast; `PLAY` exige `SETUP` + `Session`
+ * - Rate-limit anti-brute-force por IP (LRU limitado); sessões já autenticadas nunca caem por 429 externo
+ * - Limite de conexões simultâneas (`Semaphore`), deadline total de autenticação (anti-Slowloris) e `keepAlive = true`
+ * - `SPS`/`PPS` emitidos com Marker `M=0`, enfileiramento atômico de `SPS+PPS+IDR` e `rtpSeq` protegido por `txLock`
  */
 class RtspTcpServer(
     private val port: Int = 8554,
     private val username: String = "celpoint",
     private val passwordProvider: () -> String,
-    private val onLog: (String) -> Unit = {}
+    private val onLog: (String) -> Unit = {},
+    private val maxConcurrentConnections: Int = DEFAULT_MAX_CONCURRENT_CONNECTIONS
 ) {
     @Volatile
     var isRunning: Boolean = false
         private set
 
-    @Volatile
-    var clientConnected: Boolean = false
-        private set
+    private val describeWaiters = AtomicInteger(0)
 
-    @Volatile
-    private var playing: Boolean = false
+    val clientConnected: Boolean
+        get() = (activeSession?.let { !it.closed } == true) || describeWaiters.get() > 0
 
-    val streaming: Boolean get() = playing
+    val streaming: Boolean
+        get() = activeSession?.let { !it.closed && it.playing } == true
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -55,6 +59,9 @@ class RtspTcpServer(
     private var activeSession: ClientSession? = null
 
     private val sessionLock = Any()
+    private val authLock = Any()
+    private val connectionPermits = Semaphore(maxConcurrentConnections.coerceAtLeast(1))
+    private val openSockets: MutableSet<Socket> = Collections.synchronizedSet(HashSet())
 
     @Volatile
     private var sps: ByteArray? = null
@@ -62,30 +69,45 @@ class RtspTcpServer(
     @Volatile
     private var pps: ByteArray? = null
 
-    @Volatile
-    private var needIdrAfterDrop = false
-
-    private var rtpSeq = 0
     private val ssrc = 0x43454C50 // "CELP"
     private val threadCounter = AtomicInteger(0)
     private val random = SecureRandom()
 
-    private var failedAuthAttempts = 0
-    private var lockoutUntilMs = 0L
+    private class AuthRateState(var failedAttempts: Int = 0, var lockoutUntilMs: Long = 0L)
+
+    private val authByIp = object : LinkedHashMap<String, AuthRateState>(MAX_AUTH_IPS, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, AuthRateState>?): Boolean =
+            size > MAX_AUTH_IPS
+    }
+
+    private sealed class ReadResult {
+        data class Request(val method: String, val headers: Map<String, String>) : ReadResult()
+        data object IdleTimeout : ReadResult()
+        data object Closed : ReadResult()
+    }
 
     private class ClientSession(
         val socket: Socket,
         @Volatile var rtpChannel: Int = 0
     ) {
         val outboundQueue = ArrayBlockingQueue<ByteArray>(MAX_OUTBOUND_FRAMES)
+        val txLock = Any()
+        var rtpSeq: Int = 0
 
         @Volatile
-        var closed = false
+        var playing: Boolean = false
+
+        @Volatile
+        var needIdrAfterDrop: Boolean = true
+
+        @Volatile
+        var closed: Boolean = false
 
         @Volatile
         var senderThread: Thread? = null
 
         fun close() {
+            playing = false
             closed = true
             runCatching { socket.close() }
             senderThread?.interrupt()
@@ -97,6 +119,11 @@ class RtspTcpServer(
     fun setParameterSets(spsNal: ByteArray?, ppsNal: ByteArray?) {
         if (spsNal != null && spsNal.isNotEmpty()) sps = spsNal.copyOf()
         if (ppsNal != null && ppsNal.isNotEmpty()) pps = ppsNal.copyOf()
+    }
+
+    fun resetParameterSets() {
+        sps = null
+        pps = null
     }
 
     @Synchronized
@@ -116,8 +143,6 @@ class RtspTcpServer(
     }
 
     fun disconnectClient() {
-        playing = false
-        clientConnected = false
         val session = synchronized(sessionLock) {
             activeSession.also { activeSession = null }
         }
@@ -130,6 +155,10 @@ class RtspTcpServer(
         disconnectClient()
         runCatching { serverSocket?.close() }
         serverSocket = null
+        val snapshot = synchronized(openSockets) { openSockets.toList() }
+        for (sock in snapshot) {
+            runCatching { sock.close() }
+        }
     }
 
     private fun acceptLoop(ss: ServerSocket) {
@@ -140,18 +169,36 @@ class RtspTcpServer(
                 } catch (_: Exception) {
                     break
                 }
-                Thread({
-                    try {
-                        serveClient(sock)
-                    } catch (_: Exception) {
-                        // Encerramento normal ou timeout do cliente
-                    }
-                }, "celpoint-rtsp-client-${threadCounter.incrementAndGet()}")
-                    .apply { isDaemon = true }
-                    .start()
+                if (!connectionPermits.tryAcquire()) {
+                    runCatching { sock.close() }
+                    continue
+                }
+                openSockets.add(sock)
+                val started = runCatching {
+                    Thread({
+                        try {
+                            serveClient(sock)
+                        } catch (_: Exception) {
+                            // Encerramento normal ou timeout do cliente
+                        } finally {
+                            openSockets.remove(sock)
+                            runCatching { sock.close() }
+                            connectionPermits.release()
+                        }
+                    }, "celpoint-rtsp-client-${threadCounter.incrementAndGet()}")
+                        .apply { isDaemon = true }
+                        .start()
+                }.isSuccess
+                if (!started) {
+                    openSockets.remove(sock)
+                    runCatching { sock.close() }
+                    connectionPermits.release()
+                }
             }
         } finally {
+            runCatching { ss.close() }
             if (serverSocket === ss) {
+                serverSocket = null
                 isRunning = false
             }
         }
@@ -160,11 +207,15 @@ class RtspTcpServer(
     private fun serveClient(sock: Socket) {
         sock.soTimeout = CLIENT_TIMEOUT_MS
         sock.tcpNoDelay = true
+        sock.keepAlive = true
+        val remoteIp = sock.inetAddress?.hostAddress ?: "unknown"
         val input = BufferedInputStream(sock.getInputStream(), 8192)
         val os = sock.getOutputStream()
         val sessionId = generateSessionId()
-        var session = ClientSession(sock, rtpChannel = 0)
+        val session = ClientSession(sock, rtpChannel = 0)
         var attached = false
+        var authenticated = false
+        val authDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(AUTH_DEADLINE_MS)
 
         fun attachSession(rtpChan: Int) {
             val previous = synchronized(sessionLock) {
@@ -179,31 +230,40 @@ class RtspTcpServer(
                 }
             }
             previous?.close()
-            clientConnected = true
         }
 
         try {
-            while (isRunning) {
-                val req = try {
-                    readRequest(input)
-                } catch (_: SocketTimeoutException) {
-                    if (playing && attached && activeSession === session) {
-                        continue
-                    }
-                    break
-                } ?: break
+            while (isRunning && !session.closed) {
+                if (!authenticated) {
+                    val remainingMs = TimeUnit.NANOSECONDS.toMillis(authDeadlineNs - System.nanoTime())
+                    if (remainingMs <= 0L) break
+                    sock.soTimeout = minOf(CLIENT_TIMEOUT_MS.toLong(), remainingMs).toInt().coerceAtLeast(1)
+                }
 
-                val method = req.first
-                val headers = req.second
+                val readResult = readRequest(input, allowInterleavedBinary = session.playing)
+                val req = when (readResult) {
+                    is ReadResult.Request -> readResult
+                    ReadResult.IdleTimeout -> {
+                        if (session.playing && attached && activeSession === session) {
+                            continue
+                        }
+                        break
+                    }
+                    ReadResult.Closed -> break
+                }
+
+                val method = req.method
+                val headers = req.headers
                 val cseq = headers["cseq"] ?: "0"
 
-                if (method != "OPTIONS") {
-                    if (System.currentTimeMillis() < lockoutUntilMs) {
+                if (method != "OPTIONS" && !authenticated) {
+                    val nowMs = System.currentTimeMillis()
+                    if (isAuthLockedOut(remoteIp, nowMs)) {
                         sendText(os, "RTSP/1.0 429 Too Many Requests\r\nCSeq: $cseq\r\nRetry-After: 30\r\n\r\n")
                         break
                     }
                     if (!authOk(headers)) {
-                        recordAuthFailure()
+                        recordAuthFailure(remoteIp, nowMs)
                         sendText(
                             os,
                             "RTSP/1.0 401 Unauthorized\r\nCSeq: $cseq\r\n" +
@@ -211,7 +271,9 @@ class RtspTcpServer(
                         )
                         continue
                     }
-                    synchronized(sessionLock) { failedAuthAttempts = 0 }
+                    resetAuthFailures(remoteIp)
+                    authenticated = true
+                    sock.soTimeout = CLIENT_TIMEOUT_MS
                 }
 
                 when (method) {
@@ -222,23 +284,28 @@ class RtspTcpServer(
                     )
 
                     "DESCRIBE" -> {
-                        attachSession(0)
                         var sdp: String? = null
-                        val deadline = System.currentTimeMillis() + 3_000L
-                        while (isRunning && System.currentTimeMillis() < deadline) {
-                            sdp = buildSdp(sock.localAddress.hostAddress ?: "0.0.0.0")
-                            if (sdp != null) break
-                            Thread.sleep(40L)
+                        val localIp = sock.localAddress.hostAddress ?: "0.0.0.0"
+                        describeWaiters.incrementAndGet()
+                        try {
+                            val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(3L)
+                            while (isRunning && !session.closed && System.nanoTime() < deadlineNs) {
+                                sdp = buildSdp(localIp)
+                                if (sdp != null) break
+                                Thread.sleep(40L)
+                            }
+                        } finally {
+                            describeWaiters.decrementAndGet()
                         }
                         if (sdp == null) {
                             sendText(os, "RTSP/1.0 503 Service Unavailable\r\nCSeq: $cseq\r\n\r\n")
                         } else {
-                            val localIp = sock.localAddress.hostAddress ?: "0.0.0.0"
+                            val urlHost = formatHostForUrl(localIp)
                             val actualPort = boundPort()
                             sendText(
                                 os,
                                 "RTSP/1.0 200 OK\r\nCSeq: $cseq\r\n" +
-                                    "Content-Base: rtsp://$localIp:$actualPort/live/\r\n" +
+                                    "Content-Base: rtsp://$urlHost:$actualPort/live/\r\n" +
                                     "Content-Type: application/sdp\r\n" +
                                     "Content-Length: ${sdp.toByteArray(StandardCharsets.US_ASCII).size}\r\n\r\n$sdp"
                             )
@@ -246,13 +313,32 @@ class RtspTcpServer(
                     }
 
                     "SETUP" -> {
-                        val transport = headers["transport"].orEmpty()
-                        if (!transport.contains("RTP/AVP/TCP", ignoreCase = true) && transport.isNotEmpty()) {
+                        val transport = headers["transport"].orEmpty().trim()
+                        if (transport.isEmpty()) {
+                            sendText(os, "RTSP/1.0 400 Bad Request\r\nCSeq: $cseq\r\n\r\n")
+                            continue
+                        }
+                        val tcpSpec = transport.split(',')
+                            .map { it.trim() }
+                            .firstOrNull { spec ->
+                                spec.contains("RTP/AVP/TCP", ignoreCase = true) &&
+                                    !spec.contains("multicast", ignoreCase = true)
+                            }
+                        if (tcpSpec == null) {
                             sendText(os, "RTSP/1.0 461 Unsupported Transport\r\nCSeq: $cseq\r\n\r\n")
                             continue
                         }
-                        val match = Regex("""interleaved=(\d+)-(\d+)""").find(transport)
-                        val rtpChan = match?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(0, 254) ?: 0
+                        val match = INTERLEAVED_REGEX.find(tcpSpec)
+                        val rtpChan = if (match != null) {
+                            val parsed = match.groupValues[1].toIntOrNull()
+                            if (parsed == null || parsed !in 0..254) {
+                                sendText(os, "RTSP/1.0 400 Bad Request\r\nCSeq: $cseq\r\n\r\n")
+                                continue
+                            }
+                            parsed
+                        } else {
+                            0
+                        }
                         val rtcpChan = (rtpChan + 1).coerceIn(1, 255)
                         attachSession(rtpChan)
                         sendText(
@@ -264,25 +350,51 @@ class RtspTcpServer(
                     }
 
                     "PLAY" -> {
-                        if (!attached) attachSession(0)
+                        if (!attached) {
+                            sendText(os, "RTSP/1.0 455 Method Not Valid in This State\r\nCSeq: $cseq\r\n\r\n")
+                            continue
+                        }
+                        val reqSession = headers["session"]?.substringBefore(';')?.trim()
+                        if (reqSession != sessionId) {
+                            sendText(os, "RTSP/1.0 454 Session Not Found\r\nCSeq: $cseq\r\n\r\n")
+                            continue
+                        }
                         sock.soTimeout = PLAYING_TIMEOUT_MS
-                        val localIp = sock.localAddress.hostAddress ?: "0.0.0.0"
+                        val urlHost = formatHostForUrl(sock.localAddress.hostAddress ?: "0.0.0.0")
                         val actualPort = boundPort()
-                        startSenderThread(session, os)
-                        needIdrAfterDrop = true
-                        playing = true
-                        sendText(
-                            os,
+                        val playReply = (
                             "RTSP/1.0 200 OK\r\nCSeq: $cseq\r\nSession: $sessionId\r\n" +
-                                "RTP-Info: url=rtsp://$localIp:$actualPort/live/streamid=0\r\n\r\n"
-                        )
+                                "RTP-Info: url=rtsp://$urlHost:$actualPort/live/streamid=0\r\n\r\n"
+                            ).toByteArray(StandardCharsets.US_ASCII)
+                        synchronized(session.txLock) {
+                            synchronized(os) {
+                                session.outboundQueue.clear()
+                                session.needIdrAfterDrop = true
+                                os.write(playReply)
+                                if (!session.closed && activeSession === session) {
+                                    session.playing = true
+                                }
+                                os.flush()
+                            }
+                        }
+                        startSenderThread(session, os)
                     }
 
                     "GET_PARAMETER" -> {
+                        val reqSession = headers["session"]?.substringBefore(';')?.trim()
+                        if (attached && reqSession != null && reqSession != sessionId) {
+                            sendText(os, "RTSP/1.0 454 Session Not Found\r\nCSeq: $cseq\r\n\r\n")
+                            continue
+                        }
                         sendText(os, "RTSP/1.0 200 OK\r\nCSeq: $cseq\r\nSession: $sessionId\r\n\r\n")
                     }
 
                     "TEARDOWN" -> {
+                        val reqSession = headers["session"]?.substringBefore(';')?.trim()
+                        if (attached && reqSession != null && reqSession != sessionId) {
+                            sendText(os, "RTSP/1.0 454 Session Not Found\r\nCSeq: $cseq\r\n\r\n")
+                            continue
+                        }
                         sendText(os, "RTSP/1.0 200 OK\r\nCSeq: $cseq\r\nSession: $sessionId\r\n\r\n")
                         break
                     }
@@ -295,8 +407,6 @@ class RtspTcpServer(
             synchronized(sessionLock) {
                 if (activeSession === session) {
                     activeSession = null
-                    playing = false
-                    clientConnected = false
                 }
             }
         }
@@ -322,8 +432,6 @@ class RtspTcpServer(
                 synchronized(sessionLock) {
                     if (activeSession === session) {
                         activeSession = null
-                        playing = false
-                        clientConnected = false
                     }
                 }
             }
@@ -334,12 +442,25 @@ class RtspTcpServer(
         thread.start()
     }
 
-    @Synchronized
-    private fun recordAuthFailure() {
-        failedAuthAttempts++
-        if (failedAuthAttempts >= 5) {
-            lockoutUntilMs = System.currentTimeMillis() + 30_000L
-            failedAuthAttempts = 0
+    private fun isAuthLockedOut(remoteIp: String, nowMs: Long): Boolean = synchronized(authLock) {
+        val state = authByIp[remoteIp] ?: return false
+        nowMs < state.lockoutUntilMs
+    }
+
+    private fun recordAuthFailure(remoteIp: String, nowMs: Long) {
+        synchronized(authLock) {
+            val state = authByIp.getOrPut(remoteIp) { AuthRateState() }
+            state.failedAttempts++
+            if (state.failedAttempts >= MAX_AUTH_FAILURES) {
+                state.lockoutUntilMs = nowMs + AUTH_LOCKOUT_MS
+                state.failedAttempts = 0
+            }
+        }
+    }
+
+    private fun resetAuthFailures(remoteIp: String) {
+        synchronized(authLock) {
+            authByIp.remove(remoteIp)
         }
     }
 
@@ -369,46 +490,82 @@ class RtspTcpServer(
 
     /**
      * Lê uma requisição RTSP diretamente de [BufferedInputStream], descartando de forma limpa
-     * eventuais frames binários interleaved RTCP (`$` + canal + 2B len + payload).
+     * eventuais frames binários interleaved RTCP (`$`) somente quando [allowInterleavedBinary] é true.
+     * Tolera `SocketTimeoutException` apenas antes de consumir o primeiro byte da próxima mensagem.
      */
-    private fun readRequest(input: BufferedInputStream): Pair<String, Map<String, String>>? {
+    private fun readRequest(
+        input: BufferedInputStream,
+        allowInterleavedBinary: Boolean
+    ): ReadResult {
         var requestLine: String
         var blanks = 0
         while (true) {
             input.mark(4)
-            val first = input.read()
-            if (first == -1) return null
+            val first = try {
+                input.read()
+            } catch (_: SocketTimeoutException) {
+                return ReadResult.IdleTimeout
+            }
+            if (first == -1) return ReadResult.Closed
             if (first == '$'.code) {
-                val chan = input.read()
-                val hi = input.read()
-                val lo = input.read()
-                if (chan < 0 || hi < 0 || lo < 0) return null
-                val payloadLen = (hi shl 8) or lo
-                if (!skipExact(input, payloadLen)) return null
+                if (!allowInterleavedBinary) return ReadResult.Closed
+                val ok = try {
+                    val chan = input.read()
+                    val hi = input.read()
+                    val lo = input.read()
+                    if (chan < 0 || hi < 0 || lo < 0) return ReadResult.Closed
+                    val payloadLen = (hi shl 8) or lo
+                    skipExact(input, payloadLen)
+                } catch (_: SocketTimeoutException) {
+                    return ReadResult.Closed
+                }
+                if (!ok) return ReadResult.Closed
                 continue
             }
             input.reset()
-            val line = readAsciiLine(input) ?: return null
+            val line = try {
+                readAsciiLine(input)
+            } catch (_: SocketTimeoutException) {
+                return ReadResult.Closed
+            } ?: return ReadResult.Closed
             if (line.isNotBlank()) {
                 requestLine = line
                 break
             }
-            if (++blanks > MAX_BLANK_LINES) return null
+            if (++blanks > MAX_BLANK_LINES) return ReadResult.Closed
         }
 
         val method = requestLine.substringBefore(' ').uppercase()
         val headers = HashMap<String, String>()
         var headerCount = 0
         while (true) {
-            val line = readAsciiLine(input) ?: break
+            val line = try {
+                readAsciiLine(input)
+            } catch (_: SocketTimeoutException) {
+                return ReadResult.Closed
+            } ?: return ReadResult.Closed
             if (line.isBlank()) break
-            if (++headerCount > MAX_HEADERS) return null
+            if (++headerCount > MAX_HEADERS) return ReadResult.Closed
             val idx = line.indexOf(':')
             if (idx > 0) {
                 headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
             }
         }
-        return method to headers
+
+        val contentLenRaw = headers["content-length"]
+        if (contentLenRaw != null) {
+            val bodyLen = contentLenRaw.toIntOrNull() ?: return ReadResult.Closed
+            if (bodyLen < 0 || bodyLen > MAX_BODY_BYTES) return ReadResult.Closed
+            if (bodyLen > 0) {
+                val consumed = try {
+                    skipExact(input, bodyLen)
+                } catch (_: SocketTimeoutException) {
+                    return ReadResult.Closed
+                }
+                if (!consumed) return ReadResult.Closed
+            }
+        }
+        return ReadResult.Request(method, headers)
     }
 
     private fun readAsciiLine(input: InputStream): String? {
@@ -441,9 +598,13 @@ class RtspTcpServer(
         return true
     }
 
+    private fun formatHostForUrl(ip: String): String =
+        if (ip.contains(':') && !ip.startsWith('[')) "[$ip]" else ip
+
     private fun buildSdp(ip: String): String? {
         val s = sps ?: return null
         val p = pps ?: return null
+        val addrType = if (ip.contains(':')) "IP6" else "IP4"
         val enc = Base64.getEncoder()
         val spsB64 = enc.encodeToString(s)
         val ppsB64 = enc.encodeToString(p)
@@ -454,9 +615,9 @@ class RtspTcpServer(
         }
         return buildString {
             append("v=0\r\n")
-            append("o=- 0 0 IN IP4 $ip\r\n")
+            append("o=- 0 0 IN $addrType $ip\r\n")
             append("s=CelpointSentinel\r\n")
-            append("c=IN IP4 $ip\r\n")
+            append("c=IN $addrType $ip\r\n")
             append("t=0 0\r\n")
             append("m=video 0 RTP/AVP 96\r\n")
             append("a=rtpmap:96 H264/90000\r\n")
@@ -468,7 +629,7 @@ class RtspTcpServer(
 
     /**
      * Chamado na thread do encoder sem nunca bloquear em I/O de rede: apenas enfileira
-     * pacotes RTP na fila limitada do cliente ativo.
+     * pacotes RTP na fila limitada do cliente ativo de forma atômica por grupo (SPS+PPS+IDR).
      */
     fun onNal(nal: ByteArray, ptsUs: Long) {
         if (nal.isEmpty()) return
@@ -481,40 +642,61 @@ class RtspTcpServer(
             pps = nal.copyOf()
             return
         }
-        if (!playing) return
         val session = activeSession ?: return
-        if (session.closed) return
+        synchronized(session.txLock) {
+            if (session.closed || !session.playing) return
 
-        val isIdr = (nalType == 5)
-        if (needIdrAfterDrop && !isIdr) return
-        if (isIdr) {
-            needIdrAfterDrop = false
-            sps?.let { enqueueNal(session, it, ptsUs) }
-            pps?.let { enqueueNal(session, it, ptsUs) }
-        }
-        enqueueNal(session, nal, ptsUs)
-    }
+            val isIdr = (nalType == 5)
+            if (session.needIdrAfterDrop && !isIdr) return
 
-    private fun enqueueNal(session: ClientSession, nal: ByteArray, ptsUs: Long) {
-        val packets = packetizeNal(nal, ptsUs, session.rtpChannel)
-        if (session.outboundQueue.remainingCapacity() < packets.size) {
-            needIdrAfterDrop = true
-            return
-        }
-        for (pkt in packets) {
-            if (!session.outboundQueue.offer(pkt)) {
-                needIdrAfterDrop = true
+            val isVcl = nalType in 1..5
+            val nalsToSend = ArrayList<Pair<ByteArray, Boolean>>(3)
+            if (isIdr) {
+                sps?.let { nalsToSend += it to false }
+                pps?.let { nalsToSend += it to false }
+            }
+            nalsToSend += nal to isVcl
+
+            val totalPackets = nalsToSend.sumOf { (bytes, _) -> countRtpPackets(bytes.size) }
+            if (session.outboundQueue.remainingCapacity() < totalPackets) {
+                session.needIdrAfterDrop = true
                 return
+            }
+
+            if (isIdr) {
+                session.needIdrAfterDrop = false
+            }
+            for ((bytes, isAuEnd) in nalsToSend) {
+                val packets = packetizeNal(session, bytes, ptsUs, session.rtpChannel, isAuEnd)
+                for (pkt in packets) {
+                    if (!session.outboundQueue.offer(pkt)) {
+                        session.needIdrAfterDrop = true
+                        return
+                    }
+                }
             }
         }
     }
 
-    private fun packetizeNal(nal: ByteArray, ptsUs: Long, rtpChannel: Int): List<ByteArray> {
+    private fun countRtpPackets(nalSize: Int): Int {
+        if (nalSize <= MAX_RTP_PAYLOAD) return 1
+        val maxFrag = MAX_RTP_PAYLOAD - 2
+        val payloadBytes = nalSize - 1
+        return (payloadBytes + maxFrag - 1) / maxFrag
+    }
+
+    private fun packetizeNal(
+        session: ClientSession,
+        nal: ByteArray,
+        ptsUs: Long,
+        rtpChannel: Int,
+        isAccessUnitEnd: Boolean
+    ): List<ByteArray> {
         val ts90k = ((ptsUs * 90L) / 1000L).toInt()
         if (nal.size <= MAX_RTP_PAYLOAD) {
-            return listOf(buildInterleavedRtp(rtpChannel, nal, 0, nal.size, marker = true, ts90k = ts90k))
+            return listOf(buildInterleavedRtp(session, rtpChannel, nal, 0, nal.size, marker = isAccessUnitEnd, ts90k = ts90k))
         }
-        val packets = ArrayList<ByteArray>((nal.size / (MAX_RTP_PAYLOAD - 2)) + 1)
+        val packets = ArrayList<ByteArray>(countRtpPackets(nal.size))
         val nalHeader = nal[0].toInt()
         val fuIndicator = ((nalHeader and 0xE0) or 28).toByte()
         val nalType = nalHeader and 0x1F
@@ -532,13 +714,22 @@ class RtspTcpServer(
             payload[0] = fuIndicator
             payload[1] = fuHeader.toByte()
             System.arraycopy(nal, offset, payload, 2, fragLen)
-            packets += buildInterleavedRtp(rtpChannel, payload, 0, payload.size, marker = isEnd, ts90k = ts90k)
+            packets += buildInterleavedRtp(
+                session = session,
+                channel = rtpChannel,
+                payload = payload,
+                offset = 0,
+                len = payload.size,
+                marker = isEnd && isAccessUnitEnd,
+                ts90k = ts90k
+            )
             offset += fragLen
         }
         return packets
     }
 
     private fun buildInterleavedRtp(
+        session: ClientSession,
         channel: Int,
         payload: ByteArray,
         offset: Int,
@@ -555,7 +746,7 @@ class RtspTcpServer(
 
         frame[4] = 0x80.toByte()
         frame[5] = ((if (marker) 0x80 else 0x00) or 96).toByte()
-        val seq = rtpSeq++ and 0xFFFF
+        val seq = session.rtpSeq++ and 0xFFFF
         frame[6] = ((seq ushr 8) and 0xFF).toByte()
         frame[7] = (seq and 0xFF).toByte()
         frame[8] = ((ts90k ushr 24) and 0xFF).toByte()
@@ -583,12 +774,19 @@ class RtspTcpServer(
     }
 
     companion object {
+        private val INTERLEAVED_REGEX = Regex("""interleaved=(\d+)(?:-(\d+))?""", RegexOption.IGNORE_CASE)
+        private const val AUTH_DEADLINE_MS = 10_000L
         private const val CLIENT_TIMEOUT_MS = 15_000
         private const val PLAYING_TIMEOUT_MS = 60_000
+        private const val MAX_AUTH_FAILURES = 5
+        private const val AUTH_LOCKOUT_MS = 30_000L
+        private const val MAX_AUTH_IPS = 64
         private const val MAX_BLANK_LINES = 8
         private const val MAX_HEADERS = 32
         private const val MAX_LINE = 1024
+        private const val MAX_BODY_BYTES = 4096
         private const val MAX_RTP_PAYLOAD = 1400
-        private const val MAX_OUTBOUND_FRAMES = 96
+        private const val MAX_OUTBOUND_FRAMES = 512
+        private const val DEFAULT_MAX_CONCURRENT_CONNECTIONS = 4
     }
 }

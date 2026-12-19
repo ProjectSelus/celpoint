@@ -68,62 +68,72 @@ class LiveH264Encoder(
         }
     }
 
-    @Synchronized
     fun feedImage(image: ImageProxy, timestampNs: Long) {
-        val mc = codec ?: return
-        val yuv = workBuffer ?: return
-        val requiredBytes = YuvFrameHelper.fillYuv420WithStride(
-            image = image,
-            dstW = width,
-            dstH = height,
-            stride = inputStride,
-            sliceHeight = inputSliceHeight,
-            semiPlanar = semiPlanar,
-            out = yuv
-        )
+        val pendingConfigs = ArrayList<Pair<ByteArray?, ByteArray?>>(1)
+        val pendingNals = ArrayList<Triple<ByteArray, Long, Boolean>>(4)
+        synchronized(this) {
+            val mc = codec ?: return
+            val yuv = workBuffer ?: return
+            val requiredBytes = YuvFrameHelper.fillYuv420WithStride(
+                image = image,
+                dstW = width,
+                dstH = height,
+                stride = inputStride,
+                sliceHeight = inputSliceHeight,
+                semiPlanar = semiPlanar,
+                out = yuv
+            )
 
-        val nowUs = timestampNs / 1_000L
-        if (startPtsUs < 0L) startPtsUs = nowUs
-        val ptsUs = (nowUs - startPtsUs).coerceAtLeast(0L)
+            val nowUs = timestampNs / 1_000L
+            if (startPtsUs < 0L) startPtsUs = nowUs
+            val ptsUs = (nowUs - startPtsUs).coerceAtLeast(0L)
 
-        val inIdx = runCatching { mc.dequeueInputBuffer(5_000) }.getOrDefault(-1)
-        if (inIdx >= 0) {
-            val inBuf = mc.getInputBuffer(inIdx)
-            if (inBuf != null) {
-                inBuf.clear()
-                val count = minOf(requiredBytes, inBuf.remaining())
-                inBuf.put(yuv, 0, count)
-                mc.queueInputBuffer(inIdx, 0, count, ptsUs, 0)
-            }
-        }
-
-        while (true) {
-            val outIdx = runCatching { mc.dequeueOutputBuffer(info, 0) }.getOrDefault(-1)
-            if (outIdx < 0) break
-            val outBuf = mc.getOutputBuffer(outIdx)
-            if (outBuf != null && info.size > 0) {
-                outBuf.position(info.offset)
-                outBuf.limit(info.offset + info.size)
-                val packet = ByteArray(info.size)
-                outBuf.get(packet)
-                val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                val nals = splitAnnexB(packet)
-                if (isConfig) {
-                    var sps: ByteArray? = null
-                    var pps: ByteArray? = null
-                    for (nal in nals) {
-                        val t = nal.firstOrNull()?.toInt()?.and(0x1F)
-                        if (t == 7) sps = nal else if (t == 8) pps = nal
-                    }
-                    onConfig(sps, pps)
-                } else {
-                    for (nal in nals) {
-                        val t = nal.firstOrNull()?.toInt()?.and(0x1F) ?: 0
-                        onNal(nal, info.presentationTimeUs, t == 5)
-                    }
+            val inIdx = runCatching { mc.dequeueInputBuffer(5_000) }.getOrDefault(-1)
+            if (inIdx >= 0) {
+                val inBuf = mc.getInputBuffer(inIdx)
+                if (inBuf != null) {
+                    inBuf.clear()
+                    val count = minOf(requiredBytes, inBuf.remaining())
+                    inBuf.put(yuv, 0, count)
+                    mc.queueInputBuffer(inIdx, 0, count, ptsUs, 0)
                 }
             }
-            mc.releaseOutputBuffer(outIdx, false)
+
+            while (true) {
+                val outIdx = runCatching { mc.dequeueOutputBuffer(info, 0) }.getOrDefault(-1)
+                if (outIdx < 0) break
+                val outBuf = mc.getOutputBuffer(outIdx)
+                if (outBuf != null && info.size > 0) {
+                    outBuf.position(info.offset)
+                    outBuf.limit(info.offset + info.size)
+                    val packet = ByteArray(info.size)
+                    outBuf.get(packet)
+                    val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                    val nals = splitAnnexB(packet)
+                    if (isConfig) {
+                        var sps: ByteArray? = null
+                        var pps: ByteArray? = null
+                        for (nal in nals) {
+                            val t = nal.firstOrNull()?.toInt()?.and(0x1F)
+                            if (t == 7) sps = nal else if (t == 8) pps = nal
+                        }
+                        pendingConfigs.add(sps to pps)
+                    } else {
+                        for (nal in nals) {
+                            val t = nal.firstOrNull()?.toInt()?.and(0x1F) ?: 0
+                            pendingNals.add(Triple(nal, info.presentationTimeUs, t == 5))
+                        }
+                    }
+                }
+                mc.releaseOutputBuffer(outIdx, false)
+            }
+        }
+        // Invoke callbacks outside synchronized(this) to prevent lock inversion with pipelineLock
+        for ((sps, pps) in pendingConfigs) {
+            onConfig(sps, pps)
+        }
+        for ((nal, ptsUs, isKey) in pendingNals) {
+            onNal(nal, ptsUs, isKey)
         }
     }
 

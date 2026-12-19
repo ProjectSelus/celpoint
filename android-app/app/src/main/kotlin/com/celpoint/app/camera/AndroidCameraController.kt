@@ -24,12 +24,16 @@ import com.celpoint.feature.camera.CameraMediaRepository
 import com.celpoint.feature.camera.MotionMask
 import com.celpoint.feature.camera.PresenceEvaluator
 import com.celpoint.feature.camera.RtspTcpServer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
@@ -64,6 +68,26 @@ class AndroidCameraController(
 
     @Volatile
     private var rtspServer = createRtspServer(config.rtspPort)
+
+    private data class PendingAlert(
+        val eventType: String,
+        val title: String,
+        val message: String,
+        val jpeg: ByteArray?
+    )
+
+    private val urgentAlertQueue = Channel<PendingAlert>(
+        capacity = 8,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+
+    private val alertQueue = Channel<PendingAlert>(
+        capacity = 8,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+
+    @Volatile
+    private var isShutDown: Boolean = false
 
     @Volatile
     private var lastArmedState: Boolean? = null
@@ -127,6 +151,45 @@ class AndroidCameraController(
         }
     )
 
+    init {
+        scope.launch(Dispatchers.IO) {
+            while (true) {
+                // Prioriza alertas urgentes (TAMPER / SYSTEM) antes de eventos comuns
+                val next = urgentAlertQueue.tryReceive().getOrNull() ?: select<PendingAlert?> {
+                    urgentAlertQueue.onReceiveCatching { it.getOrNull() }
+                    alertQueue.onReceiveCatching { it.getOrNull() }
+                }
+                if (next == null) {
+                    if (urgentAlertQueue.isClosedForReceive && alertQueue.isClosedForReceive) break
+                    continue
+                }
+                try {
+                    val alertCfg = configStore.getAlertConfig()
+                    val cooldown = config.alertCooldownSec
+                    val res = alertDispatcher.dispatchEventAlert(
+                        config = alertCfg,
+                        cooldownSec = cooldown,
+                        eventType = next.eventType,
+                        title = next.title,
+                        message = next.message,
+                        snapshotJpeg = next.jpeg
+                    )
+                    if (!res.ok) {
+                        logger.warn("Alertas", "Falha parcial ao enviar alerta: ${res.channelResults}")
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    logger.warn("Alertas", "Erro ao despachar alerta: ${err.message}")
+                }
+            }
+        }
+    }
+
+    fun initialize() {
+        tflite.initializeIfNeeded()
+    }
+
     private fun createRtspServer(port: Int): RtspTcpServer = RtspTcpServer(
         port = port,
         username = "celpoint",
@@ -135,16 +198,21 @@ class AndroidCameraController(
     )
 
     fun startIfEnabled() {
-        sensorMonitor.start()
+        if (isShutDown) return
         if (config.enabled && !engine.active) {
             startCameraInternal(notifyOnElevationFailure = true)
         }
     }
 
     fun shutdown() {
-        sensorMonitor.stop()
+        synchronized(this) {
+            isShutDown = true
+            urgentAlertQueue.close()
+            alertQueue.close()
+            sensorMonitor.stop()
+            rtspServer.stop()
+        }
         engine.release()
-        rtspServer.stop()
         tflite.close()
     }
 
@@ -233,15 +301,21 @@ class AndroidCameraController(
             timelapseRetentionDays = config.timelapseRetentionDays.coerceIn(1, 90),
             eventRetentionDays = config.eventRetentionDays.coerceIn(1, 180),
             presenceGraceSec = config.presenceGraceSec.coerceIn(0, 3600),
-            alertCooldownSec = config.alertCooldownSec.coerceIn(0, 3600)
+            alertCooldownSec = config.alertCooldownSec.coerceIn(5, 3600)
         )
         val storageChanged = sanitized.storageMode != this.config.storageMode
+        val videoRestartChanged = sanitized.resolution != this.config.resolution ||
+            sanitized.cameraLens != this.config.cameraLens ||
+            sanitized.preBufferSec != this.config.preBufferSec ||
+            storageChanged
         val rtspChanged = sanitized.rtspEnabled != this.config.rtspEnabled ||
             sanitized.rtspPort != this.config.rtspPort
 
         if (storageChanged) {
-            engine.flushActiveWritersForStorageSwitch()
-            mediaRepo.updateStorageRoot(resolveStorageRoot(sanitized.storageMode))
+            val newRoot = resolveStorageRoot(sanitized.storageMode)
+            engine.switchStorageRoot {
+                mediaRepo.updateStorageRoot(newRoot)
+            }
         }
         this.config = sanitized
         configStore.saveCameraConfig(sanitized)
@@ -251,11 +325,21 @@ class AndroidCameraController(
             rtspServer.stop()
             if (sanitized.rtspEnabled && engine.active) {
                 val (sps, pps) = engine.currentParameterSets()
-                rtspServer = createRtspServer(sanitized.rtspPort).also {
-                    it.setParameterSets(sps, pps)
-                    it.start()
-                }
+                val nextServer = createRtspServer(sanitized.rtspPort)
+                nextServer.setParameterSets(sps, pps)
+                runCatching { nextServer.start() }
+                    .onSuccess {
+                        rtspServer = nextServer
+                    }
+                    .onFailure { err ->
+                        val msg = "Falha ao iniciar RTSP na porta ${sanitized.rtspPort}: ${err.message}"
+                        lastCameraError = msg
+                        logger.error("RTSP", msg)
+                    }
             }
+        } else if (videoRestartChanged) {
+            rtspServer.resetParameterSets()
+            rtspServer.disconnectClient()
         }
         return sanitized
     }
@@ -275,11 +359,11 @@ class AndroidCameraController(
         startCameraInternal(notifyOnElevationFailure = false)
 
     private fun startCameraInternal(notifyOnElevationFailure: Boolean): CameraStatusSnapshot {
-        val updated = synchronized(this) {
+        synchronized(this) {
+            if (isShutDown) return getStatus()
             val c = config.copy(enabled = true)
             config = c
             configStore.saveCameraConfig(c)
-            c
         }
 
         if (!engine.hasCameraPermission()) {
@@ -297,15 +381,30 @@ class AndroidCameraController(
             return getStatus()
         }
 
-        lastCameraError = null
-        sensorMonitor.start()
-        val presence = presenceEvaluator.evaluate(updated.armMode, updated.presenceDevices, updated.presenceGraceSec)
-        val started = engine.start(updated, presence.armed, lastThermalLevel)
-        if (started && updated.rtspEnabled && !rtspServer.isRunning) {
-            val (sps, pps) = engine.currentParameterSets()
-            rtspServer = createRtspServer(updated.rtspPort).also {
-                it.setParameterSets(sps, pps)
-                it.start()
+        synchronized(this) {
+            if (isShutDown || !config.enabled) return getStatus()
+            val currentCfg = config
+            lastCameraError = null
+            sensorMonitor.start()
+            val presence = presenceEvaluator.evaluate(
+                currentCfg.armMode,
+                currentCfg.presenceDevices,
+                currentCfg.presenceGraceSec
+            )
+            val started = engine.start(currentCfg, presence.armed, lastThermalLevel)
+            if (started && currentCfg.rtspEnabled && !rtspServer.isRunning) {
+                val (sps, pps) = engine.currentParameterSets()
+                val nextServer = createRtspServer(currentCfg.rtspPort)
+                nextServer.setParameterSets(sps, pps)
+                runCatching { nextServer.start() }
+                    .onSuccess {
+                        rtspServer = nextServer
+                    }
+                    .onFailure { err ->
+                        val msg = "Falha ao iniciar RTSP na porta ${currentCfg.rtspPort}: ${err.message}"
+                        lastCameraError = msg
+                        logger.error("RTSP", msg)
+                    }
             }
         }
         return getStatus()
@@ -316,6 +415,7 @@ class AndroidCameraController(
         val updated = config.copy(enabled = false)
         config = updated
         configStore.saveCameraConfig(updated)
+        sensorMonitor.stop()
         rtspServer.stop()
         engine.stop()
         return getStatus()
@@ -354,20 +454,47 @@ class AndroidCameraController(
     @Synchronized
     override fun getAlertConfigPublic(): AlertChannelConfigPublic = configStore.getAlertConfig().toPublic()
 
-    @Synchronized
     override fun updateAlertConfig(config: AlertChannelConfig): AlertChannelConfigPublic {
-        val existing = configStore.getAlertConfig()
-        val merged = config.mergePreservingSecrets(existing)
-        if (merged.ntfyEnabled && merged.ntfyServerUrl.isNotBlank()) {
+        val merged = synchronized(this) {
+            val existing = configStore.getAlertConfig()
+            config.mergePreservingSecrets(existing)
+        }
+        // Pure syntactic validation outside @Synchronized (no blocking DNS)
+        if (merged.telegramEnabled) {
+            require(merged.telegramBotToken.trim().matches(AlertDispatcher.TELEGRAM_TOKEN_REGEX)) {
+                "Bot Token do Telegram invalido."
+            }
+            require(merged.telegramChatId.trim().matches(AlertDispatcher.TELEGRAM_CHAT_ID_REGEX)) {
+                "Chat ID do Telegram invalido."
+            }
+        }
+        if (merged.ntfyEnabled) {
+            require(merged.ntfyServerUrl.isNotBlank()) { "URL do servidor ntfy obrigatoria." }
             AlertDispatcher.validateHttpUrl(
                 merged.ntfyServerUrl.trim().trimEnd('/'),
                 hasBearerToken = merged.ntfyToken.isNotBlank()
             )
+            require(merged.ntfyTopic.trim().matches(AlertDispatcher.NTFY_TOPIC_REGEX)) {
+                "Topico ntfy invalido."
+            }
         }
-        if (merged.smtpEnabled && merged.smtpHost.isNotBlank()) {
+        if (merged.smtpEnabled) {
+            require(merged.smtpHost.isNotBlank()) { "Host SMTP obrigatorio." }
+            AlertDispatcher.validateHostSyntax(merged.smtpHost.trim())
             AlertDispatcher.validateTargetHost(merged.smtpHost.trim())
+            require(merged.smtpPort in 1..65535) { "Porta SMTP invalida." }
+            require(AlertDispatcher.isValidEmailAddress(merged.smtpTo.trim())) {
+                "Destinatario de e-mail invalido."
+            }
+            if (merged.smtpUser.isNotBlank()) {
+                require(merged.smtpPort == 465 || merged.smtpStartTls) {
+                    "Autenticacao SMTP exige TLS (porta 465 ou STARTTLS)."
+                }
+            }
         }
-        configStore.saveAlertConfig(merged)
+        synchronized(this) {
+            configStore.saveAlertConfig(merged)
+        }
         return merged.toPublic()
     }
 
@@ -389,7 +516,8 @@ class AndroidCameraController(
         val snap = engine.latestSnapshot()
         // Despacha escrita em disco e envio de alertas para Dispatchers.IO (fora da thread de Sensor)
         scope.launch(Dispatchers.IO) {
-            val snapFile = if (snap != null) {
+            val hasDiskRoom = mediaRepo.hasRoomForNewRecording(config.storageCapBytes)
+            val snapFile = if (snap != null && hasDiskRoom) {
                 val seq = tamperSeq.incrementAndGet()
                 val name = "tamper_${now}_${seq}.jpg"
                 if (runCatching { mediaRepo.writeSnapshot(name, snap) }.isSuccess) name else null
@@ -403,20 +531,21 @@ class AndroidCameraController(
                 snapshotFilename = snapFile,
                 summary = "Movimentacao fisica brusca detectada (${"%.2f".format(deltaG)}g)"
             )
-            mediaRepo.recordEvent(ev)
+            runCatching { mediaRepo.recordEvent(ev) }
+                .onFailure { err ->
+                    logger.warn("Seguranca", "Falha ao registrar evento tamper em disco: ${err.message}")
+                }
             _cameraEvents.tryEmit(ev)
             dispatchAsyncAlert("TAMPER", "Celpoint ALERTA: Violacao Fisica", ev.summary, snap)
         }
     }
 
     private fun dispatchAsyncAlert(eventType: String, title: String, message: String, jpeg: ByteArray?) {
-        val alertCfg = configStore.getAlertConfig()
-        val cooldown = config.alertCooldownSec
-        scope.launch(Dispatchers.IO) {
-            val res = alertDispatcher.dispatchEventAlert(alertCfg, cooldown, eventType, title, message, jpeg)
-            if (!res.ok) {
-                logger.warn("Alertas", "Falha parcial ao enviar alerta: ${res.channelResults}")
-            }
+        val pending = PendingAlert(eventType, title, message, jpeg)
+        if (eventType == "TAMPER" || eventType == "SYSTEM") {
+            urgentAlertQueue.trySend(pending)
+        } else {
+            alertQueue.trySend(pending)
         }
     }
 

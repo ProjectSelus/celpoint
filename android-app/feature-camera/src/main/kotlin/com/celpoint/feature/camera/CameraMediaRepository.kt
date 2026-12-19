@@ -18,6 +18,7 @@ import java.util.concurrent.TimeUnit
 class CameraMediaRepository(
     initialRoot: File,
     private val minFreeDiskReserveBytes: Long = 512L * 1024L * 1024L,
+    private val freeSpaceProvider: (File) -> Long = { it.usableSpace },
     private val nowMs: () -> Long = { System.currentTimeMillis() }
 ) {
     private val json = Json {
@@ -28,6 +29,8 @@ class CameraMediaRepository(
     @Volatile
     private var rootDir: File = initialRoot
 
+    private var unquarantinedCorruptEvents: Boolean = false
+
     init {
         ensureDirs(rootDir)
     }
@@ -37,6 +40,7 @@ class CameraMediaRepository(
         if (newRoot.absolutePath == rootDir.absolutePath) return
         ensureDirs(newRoot)
         rootDir = newRoot
+        unquarantinedCorruptEvents = false
     }
 
     fun activeRootPath(): String = rootDir.absolutePath
@@ -157,20 +161,44 @@ class CameraMediaRepository(
         if (!file.exists() || !file.isFile) return false
         val deleted = file.delete()
         if (deleted && (normKind == "clip" || normKind == "snapshot")) {
-            val remaining = loadEventsLocked().filterNot { ev ->
-                (normKind == "clip" && ev.clipFilename == filename) ||
-                    (normKind == "snapshot" && ev.snapshotFilename == filename)
+            val existingClips = clipsDir().listFiles()?.asSequence()
+                ?.filter { it.isFile && !it.name.endsWith(".tmp") }
+                ?.map { it.name }?.toSet().orEmpty()
+            val existingSnaps = snapshotsDir().listFiles()?.asSequence()
+                ?.filter { it.isFile && !it.name.endsWith(".tmp") }
+                ?.map { it.name }?.toSet().orEmpty()
+            val updated = loadEventsLocked().mapNotNull { ev ->
+                when {
+                    normKind == "clip" && ev.clipFilename == filename -> {
+                        val cleared = ev.copy(clipFilename = null, durationSec = 0, sizeBytes = 0L)
+                        if (cleared.snapshotFilename != null && cleared.snapshotFilename in existingSnaps) {
+                            cleared
+                        } else {
+                            null
+                        }
+                    }
+                    normKind == "snapshot" && ev.snapshotFilename == filename -> {
+                        val cleared = ev.copy(snapshotFilename = null)
+                        if (cleared.clipFilename != null && cleared.clipFilename in existingClips) {
+                            cleared
+                        } else {
+                            null
+                        }
+                    }
+                    else -> ev
+                }
             }
-            saveEventsLocked(remaining)
+            saveEventsLocked(updated)
         }
         return deleted
     }
 
     @Synchronized
     fun hasRoomForNewRecording(capBytes: Long): Boolean {
+        if (capBytes <= 0L) return false
         val free = freeDiskBytes()
-        if (free <= minFreeDiskReserveBytes) return false
-        return totalUsedBytes() < capBytes
+        if (free <= 0L || free < minFreeDiskReserveBytes) return false
+        return totalUsedBytes() <= capBytes
     }
 
     @Synchronized
@@ -229,7 +257,7 @@ class CameraMediaRepository(
         }
     }
 
-    fun freeDiskBytes(): Long = rootDir.usableSpace
+    fun freeDiskBytes(): Long = freeSpaceProvider(rootDir)
 
     data class Counts(val clips: Int, val timelapses: Int)
 
@@ -271,34 +299,64 @@ class CameraMediaRepository(
     private fun pruneOrphanEventsLocked(eventCutoffMs: Long) {
         val current = loadEventsLocked()
         if (current.isEmpty()) return
-        val existingClips = clipsDir().listFiles()?.map { it.name }?.toSet().orEmpty()
-        val existingSnaps = snapshotsDir().listFiles()?.map { it.name }?.toSet().orEmpty()
-        val pruned = current.filter { ev ->
-            if (ev.timestampMs < eventCutoffMs) return@filter false
+        val existingClips = clipsDir().listFiles()?.asSequence()
+            ?.filter { it.isFile && !it.name.endsWith(".tmp") }
+            ?.map { it.name }?.toSet().orEmpty()
+        val existingSnaps = snapshotsDir().listFiles()?.asSequence()
+            ?.filter { it.isFile && !it.name.endsWith(".tmp") }
+            ?.map { it.name }?.toSet().orEmpty()
+        val pruned = current.mapNotNull { ev ->
+            if (ev.timestampMs < eventCutoffMs) return@mapNotNull null
             val hasFileRefs = ev.clipFilename != null || ev.snapshotFilename != null
-            if (!hasFileRefs) return@filter true
+            if (!hasFileRefs) return@mapNotNull ev
             val hasClip = ev.clipFilename != null && ev.clipFilename in existingClips
             val hasSnap = ev.snapshotFilename != null && ev.snapshotFilename in existingSnaps
-            hasClip || hasSnap
+            if (!hasClip && !hasSnap) return@mapNotNull null
+            ev.copy(
+                clipFilename = if (hasClip) ev.clipFilename else null,
+                durationSec = if (hasClip) ev.durationSec else 0,
+                sizeBytes = if (hasClip) ev.sizeBytes else 0L,
+                snapshotFilename = if (hasSnap) ev.snapshotFilename else null
+            )
         }
-        if (pruned.size != current.size) {
+        if (pruned != current) {
             saveEventsLocked(pruned)
         }
     }
 
     private fun loadEventsLocked(): List<CameraEventRecord> {
         val f = eventsFile()
-        if (!f.exists()) return emptyList()
-        return runCatching {
-            json.decodeFromString<List<CameraEventRecord>>(f.readText())
-        }.getOrDefault(emptyList())
+        if (!f.exists() || f.length() == 0L) {
+            unquarantinedCorruptEvents = false
+            return emptyList()
+        }
+        return try {
+            val loaded = json.decodeFromString<List<CameraEventRecord>>(f.readText())
+            unquarantinedCorruptEvents = false
+            loaded
+        } catch (_: Throwable) {
+            val backup = File(f.parentFile, "events.json.corrupt.${nowMs()}")
+            val quarantined = runCatching {
+                Files.move(f.toPath(), backup.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }.isSuccess
+            unquarantinedCorruptEvents = !quarantined
+            emptyList()
+        }
     }
 
     private fun saveEventsLocked(events: List<CameraEventRecord>) {
+        if (unquarantinedCorruptEvents) {
+            throw IllegalStateException("events.json corrompido nao pode ser sobrescrito sem backup")
+        }
         val f = eventsFile()
         val tmp = File(f.parentFile, "events.json.tmp")
-        tmp.writeText(json.encodeToString(events))
-        Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        try {
+            tmp.writeText(json.encodeToString(events))
+            Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
+        }
     }
 
     private fun ensureDirs(dir: File) {

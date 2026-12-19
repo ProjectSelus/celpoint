@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
@@ -15,6 +16,9 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.celpoint.app.service.CelpointForegroundService
 import com.celpoint.core.common.model.ChargeControlState
 
@@ -30,6 +34,7 @@ class MainActivity : AppCompatActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private var lastBlackoutTapMs = 0L
     private var blackoutEnabled = false
+    private var lastCameraReadyNotifyMs = 0L
 
     private val notificationPermLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -90,15 +95,11 @@ class MainActivity : AppCompatActivity() {
             lastBlackoutTapMs = now
         }
 
-        val hasCameraPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
         if (!CelpointForegroundService.isRunning) {
             ContextCompat.startForegroundService(
                 this,
                 Intent(this, CelpointForegroundService::class.java)
             )
-        } else if (hasCameraPerm && !CelpointForegroundService.cameraFgsElevated) {
-            notifyServiceCameraReady()
         }
 
         if (savedInstanceState?.getBoolean(KEY_BLACKOUT, false) == true) {
@@ -113,6 +114,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun notifyServiceCameraReady() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastCameraReadyNotifyMs < 1_000L) return
+        lastCameraReadyNotifyMs = now
         runCatching {
             ContextCompat.startForegroundService(
                 this,
@@ -138,6 +142,13 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && blackoutEnabled) {
+            applyImmersiveSystemBars(hidden = true)
+        }
+    }
+
     private fun setBlackoutMode(enabled: Boolean) {
         blackoutEnabled = enabled
         blackoutOverlay.visibility = if (enabled) View.VISIBLE else View.GONE
@@ -146,9 +157,21 @@ class MainActivity : AppCompatActivity() {
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
+        applyImmersiveSystemBars(hidden = enabled)
         val lp = window.attributes
         lp.screenBrightness = if (enabled) 0.01f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
         window.attributes = lp
+    }
+
+    private fun applyImmersiveSystemBars(hidden: Boolean) {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (hidden) {
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
     }
 
     companion object {
