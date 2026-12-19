@@ -1,0 +1,172 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light dark;
+
+  --cp-bg-light: #f1f5f9;
+  --cp-bg-dark: #090d14;
+  --cp-surface-light: #ffffff;
+  --cp-surface-dark: #111827;
+  --cp-surface-alt-light: #e2e8f0;
+  --cp-surface-alt-dark: #1b2434;
+  --cp-border-light: #cbd5e1;
+  --cp-border-dark: #283548;
+  --cp-text-light: #0f172a;
+  --cp-text-dark: #f1f5f9;
+  --cp-text-muted-light: #475569;
+  --cp-text-muted-dark: #94a3b8;
+  --cp-brand-light: #0369a1;
+  --cp-brand-dark: #38bdf8;
+  --cp-brand-text-light: #ffffff;
+  --cp-brand-text-dark: #082f49;
+  --cp-error-light: #b91c1c;
+  --cp-error-dark: #f87171;
+  --cp-error-bg-light: #fef2f2;
+  --cp-error-bg-dark: #450a0a;
+  --cp-ok-light: #15803d;
+  --cp-ok-dark: #4ade80;
+  --cp-scroll-track-light: #e2e8f0;
+  --cp-scroll-track-dark: #111827;
+  --cp-scroll-thumb-light: #64748b;
+  --cp-scroll-thumb-dark: #475569;
+
+  --cp-bg: var(--cp-bg-light);
+  --cp-surface: var(--cp-surface-light);
+  --cp-surface-alt: var(--cp-surface-alt-light);
+  --cp-border: var(--cp-border-light);
+  --cp-text: var(--cp-text-light);
+  --cp-text-muted: var(--cp-text-muted-light);
+  --cp-brand: var(--cp-brand-light);
+  --cp-brand-text: var(--cp-brand-text-light);
+  --cp-error: var(--cp-error-light);
+  --cp-error-bg: var(--cp-error-bg-light);
+  --cp-ok: var(--cp-ok-light);
+  --cp-scroll-track: var(--cp-scroll-track-light);
+  --cp-scroll-thumb: var(--cp-scroll-thumb-light);
+
+  @media (prefers-color-scheme: dark) {
+    --cp-bg: var(--cp-bg-dark);
+    --cp-surface: var(--cp-surface-dark);
+    --cp-surface-alt: var(--cp-surface-alt-dark);
+    --cp-border: var(--cp-border-dark);
+    --cp-text: var(--cp-text-dark);
+    --cp-text-muted: var(--cp-text-muted-dark);
+    --cp-brand: var(--cp-brand-dark);
+    --cp-brand-text: var(--cp-brand-text-dark);
+    --cp-error: var(--cp-error-dark);
+    --cp-error-bg: var(--cp-error-bg-dark);
+    --cp-ok: var(--cp-ok-dark);
+    --cp-scroll-track: var(--cp-scroll-track-dark);
+    --cp-scroll-thumb: var(--cp-scroll-thumb-dark);
+  }
+
+  @supports (color: light-dark(white, black)) {
+    --cp-bg: light-dark(var(--cp-bg-light), var(--cp-bg-dark));
+    --cp-surface: light-dark(var(--cp-surface-light), var(--cp-surface-dark));
+    --cp-surface-alt: light-dark(var(--cp-surface-alt-light), var(--cp-surface-alt-dark));
+    --cp-border: light-dark(var(--cp-border-light), var(--cp-border-dark));
+    --cp-text: light-dark(var(--cp-text-light), var(--cp-text-dark));
+    --cp-text-muted: light-dark(var(--cp-text-muted-light), var(--cp-text-muted-dark));
+    --cp-brand: light-dark(var(--cp-brand-light), var(--cp-brand-dark));
+    --cp-brand-text: light-dark(var(--cp-brand-text-light), var(--cp-brand-text-dark));
+    --cp-error: light-dark(var(--cp-error-light), var(--cp-error-dark));
+    --cp-error-bg: light-dark(var(--cp-error-bg-light), var(--cp-error-bg-dark));
+    --cp-ok: light-dark(var(--cp-ok-light), var(--cp-ok-dark));
+    --cp-scroll-track: light-dark(var(--cp-scroll-track-light), var(--cp-scroll-track-dark));
+    --cp-scroll-thumb: light-dark(var(--cp-scroll-thumb-light), var(--cp-scroll-thumb-dark));
+  }
+
+  accent-color: var(--cp-brand);
+  scrollbar-color: var(--cp-scroll-thumb) var(--cp-scroll-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  .cp-scroller {
+    scrollbar-width: auto;
+  }
+  .cp-scroller::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  .cp-scroller::-webkit-scrollbar-thumb {
+    background: var(--cp-scroll-thumb);
+    border-radius: 9999px;
+  }
+  .cp-scroller::-webkit-scrollbar-track {
+    background: var(--cp-scroll-track);
+  }
+}
+
+body {
+  margin: 0;
+  background-color: var(--cp-bg);
+  color: var(--cp-text);
+  font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.cp-input {
+  background-color: var(--cp-bg);
+  color: var(--cp-text);
+  border: 1px solid var(--cp-border);
+  border-radius: 0.5rem;
+  padding: 0.625rem 0.75rem;
+  width: 100%;
+  outline: none;
+}
+
+.cp-input:focus-visible {
+  outline: 2px solid var(--cp-brand);
+  outline-offset: 1px;
+}
+
+:is(.cp-input:user-invalid, .cp-input.user-invalid-fallback) {
+  border-color: var(--cp-error);
+  background-color: var(--cp-error-bg);
+}
+
+.cp-input:user-valid {
+  border-color: var(--cp-ok);
+}
+
+.cp-error-msg {
+  display: none;
+  color: var(--cp-error);
+  font-size: 0.85rem;
+  margin-top: 0.35rem;
+}
+
+.cp-field:has(:is(input:user-invalid, input.user-invalid-fallback)) .cp-error-msg {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+dialog.cp-dialog {
+  margin: auto;
+  border: 1px solid var(--cp-border);
+  border-radius: 1rem;
+  background-color: var(--cp-surface);
+  color: var(--cp-text);
+  max-width: min(92vw, 56rem);
+  width: 100%;
+  padding: 0;
+}
+
+dialog.cp-dialog::backdrop {
+  background-color: rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(2px);
+}

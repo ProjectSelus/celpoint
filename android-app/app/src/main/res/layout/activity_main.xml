@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#0A0D12">
+
+    <ScrollView
+        android:id="@+id/main_content"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:padding="20dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Celpoint Hub 24/7"
+                android:textColor="#F1F5F9"
+                android:textSize="24sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/txt_status"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:background="#111827"
+                android:padding="14dp"
+                android:text="Carregando status..."
+                android:textColor="#CBD5E1"
+                android:textSize="14sp"
+                android:fontFamily="monospace" />
+
+            <TextView
+                android:id="@+id/txt_urls"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:background="#111827"
+                android:padding="14dp"
+                android:text="Painel Web: --"
+                android:textColor="#38BDF8"
+                android:textSize="14sp"
+                android:fontFamily="monospace" />
+
+            <Button
+                android:id="@+id/btn_toggle_service"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="18dp"
+                android:backgroundTint="#0284C7"
+                android:text="Iniciar Serviço 24/7"
+                android:textColor="#FFFFFF" />
+
+            <Button
+                android:id="@+id/btn_sentinel_blackout"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:backgroundTint="#1E293B"
+                android:text="Modo Sentinela (Tela Preta — toque duplo para sair)"
+                android:textColor="#E2E8F0" />
+
+            <Button
+                android:id="@+id/btn_grant_camera"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:backgroundTint="#0F766E"
+                android:text="Permitir Câmera Sentinela"
+                android:textColor="#FFFFFF" />
+        </LinearLayout>
+    </ScrollView>
+
+    <!-- Overlay preto puro para economizar energia/OLED e evitar aquecimento -->
+    <FrameLayout
+        android:id="@+id/blackout_overlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#000000"
+        android:clickable="true"
+        android:focusable="true"
+        android:visibility="gone">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|center_horizontal"
+            android:layout_marginBottom="24dp"
+            android:text="Modo Sentinela ativo — toque duplo para sair"
+            android:textColor="#64748B"
+            android:textSize="13sp" />
+    </FrameLayout>
+</FrameLayout>

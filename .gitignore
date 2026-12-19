@@ -1,0 +1,24 @@
+# Gradle / Android
+.gradle/
+**/build/
+local.properties
+*.keystore
+*.p12
+*.jks
+*.crt
+*.apk
+*.aab
+.idea/
+*.iml
+
+# Node / Web Dashboard
+web-dashboard/node_modules/
+web-dashboard/dist/
+web-dashboard/*.tsbuildinfo
+android-app/app/src/main/assets/web/
+
+# Environment / OS
+.env
+.env.local
+.DS_Store
+Thumbs.db
