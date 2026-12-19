@@ -108,6 +108,13 @@ class AndroidCameraController(
             logger.info("Camera", "Evento ${event.type}: ${event.summary}")
             dispatchAsyncAlert(event.type, "Celpoint: ${event.type}", event.summary, jpeg)
         },
+        onEventUpdated = { updatedEvent ->
+            _cameraEvents.tryEmit(updatedEvent)
+            logger.info(
+                "Camera",
+                "Clipe finalizado (${updatedEvent.clipFilename}, ${updatedEvent.durationSec}s) para evento ${updatedEvent.id}."
+            )
+        },
         onLog = { level, msg ->
             when (level) {
                 "ERROR" -> {
@@ -129,8 +136,8 @@ class AndroidCameraController(
 
     fun startIfEnabled() {
         sensorMonitor.start()
-        if (config.enabled) {
-            startCamera()
+        if (config.enabled && !engine.active) {
+            startCameraInternal(notifyOnElevationFailure = true)
         }
     }
 
@@ -264,7 +271,10 @@ class AndroidCameraController(
         return getStatus()
     }
 
-    override fun startCamera(): CameraStatusSnapshot {
+    override fun startCamera(): CameraStatusSnapshot =
+        startCameraInternal(notifyOnElevationFailure = false)
+
+    private fun startCameraInternal(notifyOnElevationFailure: Boolean): CameraStatusSnapshot {
         val updated = synchronized(this) {
             val c = config.copy(enabled = true)
             config = c
@@ -279,7 +289,11 @@ class AndroidCameraController(
 
         val elevated = onRequestFgsCameraElevation()
         if (!elevated) {
-            lastCameraError = "Android 14/15 bloqueou elevar a câmera em segundo plano. Abra o app Celpoint na tela do celular uma vez."
+            val msg = "Android 14/15 bloqueou elevar a câmera em segundo plano. Abra o app Celpoint na tela do celular uma vez."
+            lastCameraError = msg
+            if (notifyOnElevationFailure) {
+                dispatchAsyncAlert("SYSTEM", "Celpoint ALERTA: Câmera não retomada", msg, null)
+            }
             return getStatus()
         }
 

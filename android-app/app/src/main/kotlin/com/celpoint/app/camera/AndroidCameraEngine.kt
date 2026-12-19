@@ -283,6 +283,7 @@ class AndroidCameraEngine(
     private val rtspServerProvider: () -> RtspTcpServer,
     private val tflite: TfliteObjectDetector,
     private val onEventReady: (CameraEventRecord, ByteArray?) -> Unit,
+    private val onEventUpdated: (CameraEventRecord) -> Unit = {},
     private val onLog: (String, String) -> Unit
 ) {
     private val pipelineLock = Any()
@@ -382,8 +383,7 @@ class AndroidCameraEngine(
             override fun startEventClip(reason: String) {
                 val cfg = config
                 if (!mediaRepo.hasRoomForNewRecording(cfg.storageCapBytes)) {
-                    pendingEventMeta = null
-                    onLog("WARN", "Armazenamento da camera cheio; descartando novo clipe.")
+                    onLog("WARN", "Armazenamento da camera cheio; alerta enviado, mas clipe MP4 descartado.")
                     return
                 }
                 val enc = liveEncoder ?: return
@@ -415,27 +415,15 @@ class AndroidCameraEngine(
                 val meta = pendingEventMeta
                 pendingEventMeta = null
                 if (file != null && meta != null) {
-                    val snapBytes = meta.snapshotFilename?.let { name ->
-                        runCatching { mediaRepo.resolveMediaFile("snapshot", name).readBytes() }.getOrNull()
-                    }
-                    val record = CameraEventRecord(
-                        id = meta.id,
-                        timestampMs = meta.timestampMs,
-                        type = meta.type,
-                        confidence = meta.confidence,
-                        detectedLabels = meta.labels,
+                    val updated = mediaRepo.updateEventClip(
+                        eventId = meta.id,
                         clipFilename = file.name,
-                        snapshotFilename = meta.snapshotFilename,
                         durationSec = durSec,
-                        sizeBytes = file.length(),
-                        summary = if (meta.labels.isNotEmpty()) {
-                            "Detectado: ${meta.labels.joinToString(", ")}"
-                        } else {
-                            "Movimento detectado na cena"
-                        }
+                        sizeBytes = file.length()
                     )
-                    mediaRepo.recordEvent(record)
-                    onEventReady(record, snapBytes)
+                    if (updated != null) {
+                        onEventUpdated(updated)
+                    }
                 }
             }
         }
@@ -739,17 +727,7 @@ class AndroidCameraEngine(
 
             if (now - lastRetentionAtMs >= 60_000L) {
                 lastRetentionAtMs = now
-                val protected = HashSet<String>().apply {
-                    timelapseWriter?.activeTmpFilename()?.let { add(it) }
-                    activeClipMuxer?.tempFilename?.let { add(it) }
-                    activeClipMuxer?.targetFilename?.let { add(it) }
-                }
-                mediaRepo.enforceRetention(
-                    capBytes = cfg.storageCapBytes,
-                    timelapseRetentionDays = cfg.timelapseRetentionDays,
-                    eventRetentionDays = cfg.eventRetentionDays,
-                    protectedFilenames = protected
-                )
+                enforceRetentionLocked(cfg)
             }
 
             // Feed H.264 para pre-buffer ou RTSP (inclusive durante DESCRIBE antes de PLAY!)
@@ -808,30 +786,67 @@ class AndroidCameraEngine(
         }
 
         val wasIdle = recordingFsm.state != CameraRecordingState.RECORDING_EVENT
-        if (wasIdle && mediaRepo.hasRoomForNewRecording(cfg.storageCapBytes)) {
+        if (wasIdle) {
+            if (!mediaRepo.hasRoomForNewRecording(cfg.storageCapBytes)) {
+                enforceRetentionLocked(cfg)
+            }
             val jpeg = YuvFrameHelper.toJpegBytes(image, 82, reusableNv21, lastRotationDegrees)
             if (jpeg != null) {
                 lastSnapshotJpeg = jpeg
                 lastSnapshotAtMs = now
             }
-            val snapName = if (jpeg != null) {
+            val hasDiskRoom = mediaRepo.hasRoomForNewRecording(cfg.storageCapBytes)
+            val snapName = if (jpeg != null && hasDiskRoom) {
                 val seq = eventSeq.incrementAndGet()
                 val fn = "snap_${now}_${seq}.jpg"
                 if (runCatching { mediaRepo.writeSnapshot(fn, jpeg) }.isSuccess) fn else null
             } else {
                 null
             }
+            val eventId = UUID.randomUUID().toString().take(8)
+            val initialRecord = CameraEventRecord(
+                id = eventId,
+                timestampMs = now,
+                type = eventType,
+                confidence = confidence,
+                detectedLabels = detectedLabels,
+                clipFilename = null,
+                snapshotFilename = snapName,
+                durationSec = 0,
+                sizeBytes = 0L,
+                summary = if (detectedLabels.isNotEmpty()) {
+                    "Detectado: ${detectedLabels.joinToString(", ")}"
+                } else {
+                    "Movimento detectado na cena"
+                }
+            )
+            runCatching { mediaRepo.recordEvent(initialRecord) }
             pendingEventMeta = PendingEventMeta(
-                id = UUID.randomUUID().toString().take(8),
+                id = eventId,
                 timestampMs = now,
                 type = eventType,
                 labels = detectedLabels,
                 confidence = confidence,
                 snapshotFilename = snapName
             )
+            onEventReady(initialRecord, jpeg)
         }
 
         recordingFsm.onTriggerDetected(eventType)
+    }
+
+    private fun enforceRetentionLocked(cfg: CameraConfig) {
+        val protected = HashSet<String>().apply {
+            timelapseWriter?.activeTmpFilename()?.let { add(it) }
+            activeClipMuxer?.tempFilename?.let { add(it) }
+            activeClipMuxer?.targetFilename?.let { add(it) }
+        }
+        mediaRepo.enforceRetention(
+            capBytes = cfg.storageCapBytes,
+            timelapseRetentionDays = cfg.timelapseRetentionDays,
+            eventRetentionDays = cfg.eventRetentionDays,
+            protectedFilenames = protected
+        )
     }
 
     private fun updateDetectorMaskLocked() {

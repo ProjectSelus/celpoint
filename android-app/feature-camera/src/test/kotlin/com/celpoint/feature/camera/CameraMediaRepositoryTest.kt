@@ -110,4 +110,68 @@ class CameraMediaRepositoryTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun updatesEventWithClipMetadataAndPreservesAlertOnlyEventsUntilExpiry() {
+        val tempRoot = Files.createTempDirectory("celpoint-cam-events").toFile()
+        var now = 20L * 24L * 3600L * 1000L
+        try {
+            val repo = CameraMediaRepository(tempRoot, minFreeDiskReserveBytes = 0L) { now }
+
+            val alertOnly = CameraEventRecord(
+                id = "ev-alert",
+                timestampMs = now - 10_000L,
+                type = "PERSON",
+                clipFilename = null,
+                snapshotFilename = null,
+                summary = "Detectado: person"
+            )
+            repo.recordEvent(alertOnly)
+
+            // Evento sem arquivos de midia (ex.: disco cheio ou alerta T=0) permanece ate expirar por idade
+            repo.enforceRetention(
+                capBytes = 100_000L,
+                timelapseRetentionDays = 3,
+                eventRetentionDays = 14
+            )
+            assertEquals(1, repo.listEvents().size)
+            assertEquals("ev-alert", repo.listEvents().first().id)
+
+            // Atualiza metadados do clipe no mesmo registro, sem duplicar
+            val updated = repo.updateEventClip(
+                eventId = "ev-alert",
+                clipFilename = "clip_1.mp4",
+                durationSec = 18,
+                sizeBytes = 2048L
+            )
+            assertEquals("clip_1.mp4", updated?.clipFilename)
+            assertEquals(18, updated?.durationSec)
+            assertEquals(2048L, updated?.sizeBytes)
+            assertEquals(1, repo.listEvents().size)
+            assertEquals("clip_1.mp4", repo.listEvents().first().clipFilename)
+            assertEquals(18, repo.listEvents().first().durationSec)
+            assertEquals(2048L, repo.listEvents().first().sizeBytes)
+
+            // Novo evento alert-only expirado (> 14d) e removido pela retencao
+            repo.recordEvent(
+                CameraEventRecord(
+                    id = "ev-old-alert",
+                    timestampMs = now - 15L * 24L * 3600L * 1000L,
+                    type = "MOTION",
+                    clipFilename = null,
+                    snapshotFilename = null
+                )
+            )
+            File(repo.clipsDir(), "clip_1.mp4").writeBytes(ByteArray(2048))
+            repo.enforceRetention(
+                capBytes = 100_000L,
+                timelapseRetentionDays = 3,
+                eventRetentionDays = 14
+            )
+            assertEquals(1, repo.listEvents().size)
+            assertEquals("ev-alert", repo.listEvents().first().id)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 }

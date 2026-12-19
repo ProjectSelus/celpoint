@@ -90,14 +90,14 @@ class MainActivity : AppCompatActivity() {
             lastBlackoutTapMs = now
         }
 
+        val hasCameraPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
         if (!CelpointForegroundService.isRunning) {
             ContextCompat.startForegroundService(
                 this,
                 Intent(this, CelpointForegroundService::class.java)
             )
-        } else if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
-        ) {
+        } else if (hasCameraPerm && !CelpointForegroundService.cameraFgsElevated) {
             notifyServiceCameraReady()
         }
 
@@ -125,6 +125,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        val hasCameraPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        if (CelpointForegroundService.isRunning && hasCameraPerm && !CelpointForegroundService.cameraFgsElevated) {
+            notifyServiceCameraReady()
+        }
         handler.post(uiRefreshRunnable)
     }
 
@@ -136,6 +141,11 @@ class MainActivity : AppCompatActivity() {
     private fun setBlackoutMode(enabled: Boolean) {
         blackoutEnabled = enabled
         blackoutOverlay.visibility = if (enabled) View.VISIBLE else View.GONE
+        if (enabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
         val lp = window.attributes
         lp.screenBrightness = if (enabled) 0.01f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
         window.attributes = lp

@@ -91,6 +91,10 @@ class CelpointForegroundService : LifecycleService() {
         @Volatile
         var latestCameraStatus: CameraStatusSnapshot? = null
             private set
+
+        @Volatile
+        var cameraFgsElevated: Boolean = false
+            private set
     }
 
     private lateinit var configStore: AndroidConfigStore
@@ -162,6 +166,13 @@ class CelpointForegroundService : LifecycleService() {
             0
         }
         ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification("Iniciando Celpoint Hub..."), fgsType)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            cameraFgsElevated = true
+        } else if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            elevateForegroundTypeWithCamera()
+        }
 
         acquireLocks()
         registerEventLogging()
@@ -196,9 +207,12 @@ class CelpointForegroundService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         if (intent?.action == ACTION_CAMERA_PERMISSION_GRANTED && ::cameraController.isInitialized) {
+            val elevated = elevateForegroundTypeWithCamera()
             lifecycleScope.launch(Dispatchers.IO) {
                 runCatching {
-                    cameraController.startIfEnabled()
+                    if (elevated) {
+                        cameraController.startIfEnabled()
+                    }
                     latestCameraStatus = cameraController.getStatus()
                 }.onFailure { err ->
                     logger.warn("Camera", "Falha ao iniciar camera apos permissao: ${err.message}")
@@ -220,6 +234,7 @@ class CelpointForegroundService : LifecycleService() {
 
     override fun onDestroy() {
         isRunning = false
+        cameraFgsElevated = false
         evalTriggerChannel.close()
         runCatching { unregisterReceiver(batteryReceiver) }
         runCatching { networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) } }
@@ -243,6 +258,7 @@ class CelpointForegroundService : LifecycleService() {
         chargeController.reconcileOnStartup()
         if (rootStatus.rootAvailable) {
             runCatching { rootExecutor.exec("dumpsys deviceidle whitelist +$packageName") }
+            runCatching { rootExecutor.exec("appops set $packageName SYSTEM_ALERT_WINDOW allow") }
         }
         logger.info(
             "Root",
@@ -361,13 +377,21 @@ class CelpointForegroundService : LifecycleService() {
         updateNotification("Ativo: https://$lanIp:$httpsPort")
     }
 
+    @Synchronized
     private fun elevateForegroundTypeWithCamera(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            cameraFgsElevated = true
+            return true
+        }
         val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
         if (!granted) {
+            cameraFgsElevated = false
             logger.warn("Camera", "Elevacao FGS ignorada: permissao CAMERA nao concedida.")
             return false
+        }
+        if (cameraFgsElevated) {
+            return true
         }
         return runCatching {
             ServiceCompat.startForeground(
@@ -376,8 +400,10 @@ class CelpointForegroundService : LifecycleService() {
                 buildNotification("Ativo (+ Câmera): https://$activeLanIp:${configStore.getHttpsPort()}"),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
             )
+            cameraFgsElevated = true
             true
         }.getOrElse { err ->
+            cameraFgsElevated = false
             logger.error("Camera", "Falha ao elevar FGS para camera (Android 14/15): ${err.message}")
             false
         }

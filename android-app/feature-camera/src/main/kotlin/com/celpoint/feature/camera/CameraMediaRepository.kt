@@ -98,6 +98,26 @@ class CameraMediaRepository(
     }
 
     @Synchronized
+    fun updateEventClip(
+        eventId: String,
+        clipFilename: String,
+        durationSec: Int,
+        sizeBytes: Long
+    ): CameraEventRecord? {
+        val existing = loadEventsLocked().toMutableList()
+        val idx = existing.indexOfFirst { it.id == eventId }
+        if (idx < 0) return null
+        val updated = existing[idx].copy(
+            clipFilename = clipFilename,
+            durationSec = durationSec,
+            sizeBytes = sizeBytes
+        )
+        existing[idx] = updated
+        saveEventsLocked(existing)
+        return updated
+    }
+
+    @Synchronized
     fun listEvents(limit: Int = 100): List<CameraEventRecord> =
         loadEventsLocked().take(limit.coerceIn(1, MAX_EVENTS))
 
@@ -255,6 +275,8 @@ class CameraMediaRepository(
         val existingSnaps = snapshotsDir().listFiles()?.map { it.name }?.toSet().orEmpty()
         val pruned = current.filter { ev ->
             if (ev.timestampMs < eventCutoffMs) return@filter false
+            val hasFileRefs = ev.clipFilename != null || ev.snapshotFilename != null
+            if (!hasFileRefs) return@filter true
             val hasClip = ev.clipFilename != null && ev.clipFilename in existingClips
             val hasSnap = ev.snapshotFilename != null && ev.snapshotFilename in existingSnaps
             hasClip || hasSnap
