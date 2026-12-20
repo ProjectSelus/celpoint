@@ -28,30 +28,12 @@ Este documento consolida o status das correções da auditoria independente da *
   - **Hardening da rodada Goldfish da Parte 4:** épocas persistidas e separadas (`adminEpoch` / `webhookEpoch` com `.commit()`) + `POST /api/v1/camera/presence/webhook-token/revoke`, resposta mínima `PresenceWebhookResponse` + rate-limit + validação `deviceName` (`1..64`), `ip neigh show` autoritativo sobre `/proc/net/arp` `0x2`, validação estrita de IPv4/MAC + `ProcessBuilder` `ping` fora da shell root, `pollPresence()` desacoplado do loop de bateria, `webhookStates` persistido/case-insensitive/limitado + relógio monotônico + `DISARMED -> AUTO_PRESENCE` com carência, `bufCap` consultado antes de `getInputImage()` para `queueInputBuffer`, bootstrap de `SPS`/`PPS` com `preBufferSec == 0`, fallback HW→SW com `isSizeSupported` + `timelapse` `960×544`, `INFO_OUTPUT_FORMAT_CHANGED`/buffer combinado `CODEC_CONFIG | KEY_FRAME`, drain no EOS do `TimelapseMp4Writer`, `disconnectAllClients()` na rotação RTSP, `paramSets` atômico + filtro `10/11/12` no `RtspTcpServer`, limpeza de `CameraX`/`Observer` em falha de `enc.start()` e shutdown seguro de `analysisExec`.
   - Testes adicionados/expandidos: `SecurityPrimitivesTest`, `PresenceEvaluatorTest`, `LanPresenceScannerTest`, `CelpointServerRoutesTest`, `RtspTcpServerTest`, `H264AndYuvHelperTest`.
 
----
-
-## Parte 5 — Dashboard Web, Retenção, Tickets e Higiene Release (`P1-3`, `P1-5 Web`, `P2-1`, `P2-2`, `P2-3`)
-
-### 1. Dashboard Web (`web-dashboard/src/pages/CameraSentinelPage.tsx`)
-- **Alinhamento da Grade ROI (`P1-3`):** capturar `naturalWidth` / `naturalHeight` no `onLoad` da `<img>` e aplicar `aspectRatio: "${naturalWidth} / ${naturalHeight}"` dinamicamente ao container pai (`max-h-[60vh] mx-auto w-fit`), garantindo alinhamento exato em celulares na vertical (9:16 / 4:3).
-- **Acessibilidade da Grade 32×24 (`P2-3`):** implementar *roving `tabIndex`* (`role="grid"`, apenas 1 célula com `tabIndex={0}`, demais `tabIndex={-1}`, navegação por `ArrowUp/Down/Left/Right`).
-- **Formulário SMTP (`P1-5 Web`):** trocar `<input type="email">` por `<input type="text">` em **Usuário SMTP** (permite `apikey`, `AKIA...`, SASL) e adicionar checkbox para `smtpStartTls`.
-- **Token restrito de presença na UI (`P1-4` UI):** expor botão para gerar/copiar/revogar o token restrito via `POST /api/v1/camera/presence/webhook-token` e `POST /api/v1/camera/presence/webhook-token/revoke` (Tasker / Home Assistant).
-- **Download de mídia (`P2-2`):** gerar novo ticket escopado ao clicar em **"Baixar"** no modal `<video>`.
-- **Testes Vitest (`CameraSentinel.test.tsx`):** cobrir proporção retrato (`720×1280`), submissão de `smtpUser = "apikey"` e navegação por teclado na grade ROI.
-
-### 2. Backend — Retenção, `.tmp` e Tickets (`CameraMediaRepository.kt`, `TokenManager.kt`, `CelpointServer.kt`)
-- **`P2-1` Retenção Camada 2:** em `CameraMediaRepository.enforceRetention()`, purgar primeiro segmentos `timelapse` mais antigos antes de remover `clips` e `snapshots` de eventos.
-- **`P2-2` Bloqueio `.tmp`:** rejeitar `clean.endsWith(".tmp")` em `CameraMediaRepository.validateFilename()`.
-- **`P2-2` TTL de vídeo:** elevar TTL apenas para escopos `camera:(clip|timelapse)/...` (ex.: `600s`–`900s`).
-- **`P2-2` Escopo exato em `?ticket=`:** adicionar `TokenManager.verifyExactScope(ticket, requiredScope)` exigindo `claims.scope == requiredScope` (não aceitar `SCOPE_ADMIN` via query string).
-
-### 3. Build Release APK (`android-app/app/build.gradle.kts` + `proguard-rules.pro`)
-- **`P2-3` Tamanho do APK:** configurar `ndk.abiFilters += listOf("arm64-v8a", "armeabi-v7a")` (ou `splits { abi { ... } }`) para remover ~9 MB de `libtensorflowlite_jni.so` x86/x86_64 em builds ARM.
-- Restringir regras ProGuard de `io.netty.**` e `org.bouncycastle.**` apenas às classes efetivamente refletidas (`Atomic*FieldUpdater`, `ChannelHandler`, provedores JCA usados).
-
-### 4. Validação Final (Parte 5)
-- Executar `scripts/build-all.ps1` completo (Vitest + Build Web + Sync + Testes Android + APK) e validar Build Release R8 (`assembleRelease`).
+- **Parte 5 (`P1-3`, `P1-4 UI`, `P1-5 Web`, `P2-1`, `P2-2`, `P2-3` — Dashboard Web, Retenção, Tickets e Higiene Release):**
+  - `CameraMediaRepository`: Camada 2 de retenção purga `timelapse` (mais antigos primeiro) antes de `clips`/`snapshots` de eventos; `validateFilename()` rejeita `.tmp`.
+  - `TokenManager` + `CelpointServer`: adicionado `verifyExactScope()` exigido para `?ticket=` (rejeita `SCOPE_ADMIN` na query string); TTL de `900s` para `camera:(clip|timelapse)/...` (`60s` para os demais e `365d` para `presence:webhook`); rejeição de escopos `.tmp` em `/api/v1/auth/ticket`.
+  - `CameraSentinelPage` + clientes API: alinhamento dinâmico da grade ROI (`aspectRatio` via `naturalWidth`/`naturalHeight` + `object-fill`), *roving `tabIndex`* em `role="grid"` com setas/`Home`/`End`, `Usuário SMTP` como `type="text"` + checkbox `smtpStartTls`, geração/revogação do token restrito de presença na UI, e emissão de novo ticket escopado ao clicar em **"Baixar"** no modal `<video>`.
+  - `app/build.gradle.kts` + `proguard-rules.pro`: `ndk.abiFilters` restrito a `arm64-v8a` e `armeabi-v7a`, e regras ProGuard restritas para `io.netty.**` e `org.bouncycastle.**`.
+  - Testes atualizados/expandidos: `CameraMediaRepositoryTest`, `SecurityPrimitivesTest`, `CelpointServerRoutesTest`, `CameraSentinel.test.tsx`.
 
 ---
 

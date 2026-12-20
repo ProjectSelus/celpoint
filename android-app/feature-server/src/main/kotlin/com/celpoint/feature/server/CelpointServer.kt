@@ -333,16 +333,22 @@ fun Application.configureCelpointModule(deps: CelpointServerDeps) {
                 req.scope.length > 5 &&
                 !req.scope.contains("..") &&
                 req.scope.none { it == '\r' || it == '\n' || it == '\u0000' }
+            val validCameraMediaScope = CAMERA_MEDIA_SCOPE_REGEX.matches(req.scope) &&
+                !req.scope.endsWith(".tmp", ignoreCase = true)
             val validScope = req.scope == TokenManager.SCOPE_WS ||
                 req.scope == TokenManager.SCOPE_CAMERA_LIVE ||
                 req.scope == TokenManager.SCOPE_PRESENCE_WEBHOOK ||
                 validFileScope ||
-                CAMERA_MEDIA_SCOPE_REGEX.matches(req.scope)
+                validCameraMediaScope
             if (!validScope) {
                 call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("Escopo de ticket invalido."))
                 return@post
             }
-            val ttl = if (req.scope == TokenManager.SCOPE_PRESENCE_WEBHOOK) 365L * 86_400L else 60L
+            val ttl = when {
+                req.scope == TokenManager.SCOPE_PRESENCE_WEBHOOK -> 365L * 86_400L
+                req.scope.startsWith("camera:clip/") || req.scope.startsWith("camera:timelapse/") -> 900L
+                else -> 60L
+            }
             val ticket = deps.tokenManager.issueScopedTicket(scope = req.scope, ttlSeconds = ttl)
             if (req.scope == TokenManager.SCOPE_PRESENCE_WEBHOOK) {
                 call.response.header(HttpHeaders.CacheControl, "no-store")
@@ -700,6 +706,10 @@ fun Application.configureCelpointModule(deps: CelpointServerDeps) {
             val filename = call.parameters["filename"].orEmpty()
             val requiredScope = TokenManager.cameraMediaScope(normKind, filename)
             if (!call.requireAdminOrScopedTicket(deps.tokenManager, requiredScope)) return@get
+            if (filename.trim().endsWith(".tmp", ignoreCase = true)) {
+                call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("Arquivo temporario nao acessivel."))
+                return@get
+            }
 
             val file = try {
                 withContext(Dispatchers.IO) { cam.resolveMediaFile(normKind, filename) }
@@ -775,6 +785,10 @@ fun Application.configureCelpointModule(deps: CelpointServerDeps) {
             }
             val kind = call.parameters["kind"].orEmpty()
             val filename = call.parameters["filename"].orEmpty()
+            if (filename.trim().endsWith(".tmp", ignoreCase = true)) {
+                call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("Arquivo temporario nao acessivel."))
+                return@delete
+            }
             try {
                 val deleted = withContext(Dispatchers.IO) { cam.deleteMedia(kind, filename) }
                 if (!deleted) {
@@ -870,7 +884,7 @@ fun Application.configureCelpointModule(deps: CelpointServerDeps) {
             val ticket = call.request.queryParameters["ticket"]
             val authorized = when {
                 bearer != null -> deps.tokenManager.verify(bearer, TokenManager.SCOPE_ADMIN) != null
-                ticket != null -> deps.tokenManager.verify(ticket, TokenManager.SCOPE_WS) != null
+                ticket != null -> deps.tokenManager.verifyExactScope(ticket, TokenManager.SCOPE_WS) != null
                 else -> false
             }
             if (!authorized) {
@@ -968,7 +982,7 @@ private suspend fun ApplicationCall.requireAdminOrScopedTicket(
         return true
     }
     val ticket = request.queryParameters["ticket"]?.trim()?.ifEmpty { null }
-    if (ticket != null && tokenManager.verify(ticket, requiredScope) != null) {
+    if (ticket != null && tokenManager.verifyExactScope(ticket, requiredScope) != null) {
         return true
     }
     respond(HttpStatusCode.Unauthorized, ApiErrorResponse("Token ou ticket ausente/invalido."))

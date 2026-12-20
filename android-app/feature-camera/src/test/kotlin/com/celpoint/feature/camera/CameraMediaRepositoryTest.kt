@@ -56,7 +56,7 @@ class CameraMediaRepositoryTest {
             assertTrue(eventClip.exists()) // evento ainda dentro de 14d
             assertTrue(activeClip.exists()) // protegido
 
-            // Camada 2 (cota 5500 bytes < 6144 usados): remove mais antigo nao protegido (eventClip)
+            // Camada 2 (cota 5500 bytes < 6144 usados): prioriza purgar timelapse (recentTl) antes de clipe de evento (eventClip)
             val freedQuota = repo.enforceRetention(
                 capBytes = 5500L,
                 timelapseRetentionDays = 3,
@@ -64,8 +64,8 @@ class CameraMediaRepositoryTest {
                 protectedFilenames = setOf("clip_open.mp4")
             )
             assertTrue(freedQuota >= 1024L)
-            assertFalse(eventClip.exists())
-            assertTrue(recentTl.exists())
+            assertFalse(recentTl.exists())
+            assertTrue(eventClip.exists())
             assertTrue(activeClip.exists())
 
             // Tamper snapshot-only: deleteMedia remove evento e pruneOrphan remove quando arquivo some do disco
@@ -80,7 +80,7 @@ class CameraMediaRepositoryTest {
                 )
             )
             assertTrue(repo.deleteMedia("snapshot", "snap_tamper.jpg"))
-            assertEquals(0, repo.listEvents().size)
+            assertEquals(listOf("ev1"), repo.listEvents().map { it.id })
 
             val orphanSnap = repo.writeSnapshot("snap_orphan.jpg", ByteArray(256))
             orphanSnap.setLastModified(now - 60_000L)
@@ -100,11 +100,14 @@ class CameraMediaRepositoryTest {
             }
             repo.enforceRetention(capBytes = 100_000L, timelapseRetentionDays = 30, eventRetentionDays = 30)
             assertFalse(staleTmp.exists())
-            assertEquals(0, repo.listEvents().size)
+            assertEquals(listOf("ev1"), repo.listEvents().map { it.id })
 
-            // Path traversal bloqueado
+            // Path traversal e .tmp bloqueados
             assertThrows(IllegalArgumentException::class.java) {
                 repo.resolveMediaFile("clip", "../events.json")
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                repo.resolveMediaFile("clip", "clip_1.mp4.tmp")
             }
         } finally {
             tempRoot.deleteRecursively()

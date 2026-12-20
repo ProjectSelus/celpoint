@@ -70,4 +70,98 @@ describe("CameraSentinelPage", () => {
 
     expect(await screen.findByRole("alert")).toHaveTextContent(/Permissão de câmera \(CAMERA\) ainda não concedida/i);
   });
+
+  it("alinha grade ROI em retrato, usa roving tabIndex em 32x24, aceita smtpUser apikey e gerencia token webhook", async () => {
+    const client = new DemoCelpointClient();
+    const saveAlertsSpy = vi.spyOn(client, "updateAlertConfig");
+    const genTokenSpy = vi.spyOn(client, "createPresenceWebhookToken");
+    const revokeTokenSpy = vi.spyOn(client, "revokePresenceWebhookTokens");
+
+    render(<CameraSentinelPage client={client} token="demo-token" />);
+
+    const img = await screen.findByAltText("Frame recente da Câmera Sentinela");
+    Object.defineProperty(img, "naturalWidth", { value: 720, configurable: true });
+    Object.defineProperty(img, "naturalHeight", { value: 1280, configurable: true });
+    fireEvent.load(img);
+    expect(screen.getByTestId("roi-stage").style.aspectRatio).toBe("720 / 1280");
+
+    // Alterna para grade 32x24 e verifica roving tabIndex (apenas 1 parada de Tab)
+    fireEvent.click(screen.getByRole("button", { name: "Grade 32×24" }));
+    const cells = screen.getAllByRole("button", { name: /^Célula \d+ \(/i });
+    expect(cells.length).toBe(768);
+    expect(cells.filter((el) => el.getAttribute("tabindex") === "0").length).toBe(1);
+    expect(cells[0]).toHaveAttribute("tabindex", "0");
+
+    fireEvent.keyDown(cells[0], { key: "ArrowRight" });
+    expect(cells[0]).toHaveAttribute("tabindex", "-1");
+    expect(cells[1]).toHaveAttribute("tabindex", "0");
+
+    fireEvent.keyDown(cells[1], { key: "ArrowDown" });
+    expect(cells[1]).toHaveAttribute("tabindex", "-1");
+    expect(cells[33]).toHaveAttribute("tabindex", "0");
+
+    // Home/End respeitam a linha atual; Ctrl+End vai até o fim da grade (767)
+    fireEvent.keyDown(cells[33], { key: "End" });
+    expect(cells[63]).toHaveAttribute("tabindex", "0");
+    fireEvent.keyDown(cells[63], { key: "Home" });
+    expect(cells[32]).toHaveAttribute("tabindex", "0");
+    fireEvent.keyDown(cells[32], { key: "End", ctrlKey: true });
+    expect(cells[767]).toHaveAttribute("tabindex", "0");
+
+    // Formulário SMTP aceita smtpUser não-email ("apikey") e controla smtpStartTls
+    fireEvent.change(screen.getByLabelText("Usuário SMTP"), { target: { value: "apikey" } });
+    fireEvent.click(screen.getByLabelText("Usar STARTTLS no SMTP"));
+    fireEvent.click(screen.getByRole("button", { name: "Salvar Canais de Alerta" }));
+    await waitFor(() => {
+      expect(saveAlertsSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(saveAlertsSpy.mock.calls[0][1].smtpUser).toBe("apikey");
+    expect(saveAlertsSpy.mock.calls[0][1].smtpStartTls).toBe(false);
+
+    // Geração e revogação do token restrito de webhook de presença
+    fireEvent.click(screen.getByRole("button", { name: "Gerar Token Webhook" }));
+    await waitFor(() => {
+      expect(genTokenSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.getByText(/demo\.webhook\./i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Revogar Tokens Webhook" }));
+    await waitFor(() => {
+      expect(revokeTokenSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.queryByText(/demo\.webhook\./i)).not.toBeInTheDocument();
+  });
+
+  it("gera novo ticket escopado ao clicar em Baixar no modal de mídia", async () => {
+    const client = new DemoCelpointClient();
+    const ticketSpy = vi.spyOn(client, "createTicket");
+    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      vi.spyOn(client, "getCameraMediaUrlWithTicket").mockImplementation(
+        (ticket: string, kind: string) =>
+          `https://example.test/api/v1/camera/media/${kind}/clip.mp4?ticket=${ticket}`
+      );
+
+      render(<CameraSentinelPage client={client} token="demo-token" />);
+      await waitFor(() => {
+        expect(screen.getByText(/Clipes \(/i)).toBeInTheDocument();
+      });
+
+      const openButtons = await screen.findAllByRole("button", { name: /Ver clipe/i });
+      const countBeforeOpen = ticketSpy.mock.calls.length;
+      fireEvent.click(openButtons[0]);
+
+      const downloadBtn = await screen.findByRole("button", { name: "Baixar", hidden: true });
+      const countBeforeDownload = ticketSpy.mock.calls.length;
+      expect(countBeforeDownload).toBe(countBeforeOpen + 1);
+
+      fireEvent.click(downloadBtn);
+      await waitFor(() => {
+        expect(ticketSpy.mock.calls.length).toBe(countBeforeDownload + 1);
+      });
+      expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      anchorClickSpy.mockRestore();
+    }
+  });
 });

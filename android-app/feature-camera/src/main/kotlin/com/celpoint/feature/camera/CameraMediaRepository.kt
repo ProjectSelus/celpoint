@@ -70,6 +70,9 @@ class CameraMediaRepository(
         require(clean.matches(FILENAME_REGEX)) {
             "Nome de arquivo invalido."
         }
+        require(!clean.endsWith(".tmp", ignoreCase = true)) {
+            "Arquivo temporario nao acessivel."
+        }
         return clean
     }
 
@@ -223,15 +226,17 @@ class CameraMediaRepository(
         freed += deleteStaleTemps(clipsDir(), tmpCutoff, protectedFilenames)
         freed += deleteStaleTemps(snapshotsDir(), tmpCutoff, protectedFilenames)
 
-        // Camada 2: teto de cota e reserva mínima de disco livre (FIFO mais antigos primeiro)
+        // Camada 2: teto de cota e reserva mínima de disco livre
+        // Prioriza purgar timelapses de rotina (mais antigos primeiro) antes de clipes/snapshots de eventos
         var used = totalUsedBytes()
         var free = freeDiskBytes()
         if (used > capBytes || free < minFreeDiskReserveBytes) {
-            val candidates = (
-                listFilesSortedOldest(timelapseDir()) +
-                    listFilesSortedOldest(clipsDir()) +
+            val timelapseCandidates = listFilesSortedOldest(timelapseDir())
+            val eventCandidates = (
+                listFilesSortedOldest(clipsDir()) +
                     listFilesSortedOldest(snapshotsDir())
                 ).sortedBy { it.lastModified() }
+            val candidates = timelapseCandidates + eventCandidates
 
             for (f in candidates) {
                 if (used <= capBytes && free >= minFreeDiskReserveBytes) break

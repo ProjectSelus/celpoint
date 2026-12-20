@@ -787,4 +787,85 @@ class CelpointServerRoutesTest {
             camDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun mediaTicketsRespectVideoTtlRejectTmpAndEnforceExactScopeOnQueryTicket() = testApplication {
+        val vaultDir = Files.createTempDirectory("celpoint-srv-tickets-vault").toFile()
+        val camDir = Files.createTempDirectory("celpoint-srv-tickets").toFile()
+        try {
+            val deps = FakeServerDeps(vaultDir = vaultDir, cameraDir = camDir)
+            application { configureCelpointModule(deps) }
+
+            val setupResp = client.post("/api/v1/auth/setup") {
+                contentType(ContentType.Application.Json)
+                setBody(json.encodeToString(AuthCredentialsRequest("MinhaSenhaForte1")))
+            }
+            val adminToken = json.decodeFromString<AuthTokenResponse>(setupResp.bodyAsText()).token
+
+            // Vídeo (clip/timelapse) -> 900s; live/snapshot/ws -> 60s
+            for (scope in listOf("camera:clip/ev_test.mp4", "camera:timelapse/tl_1.mp4")) {
+                val resp = client.post("/api/v1/auth/ticket") {
+                    header(HttpHeaders.Authorization, "Bearer $adminToken")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"scope":"$scope"}""")
+                }
+                assertEquals(HttpStatusCode.OK, resp.status)
+                assertEquals(900L, json.decodeFromString<TestTicketResponse>(resp.bodyAsText()).expiresInSeconds)
+            }
+            for (scope in listOf("camera:live", "camera:snapshot/s1.jpg", "ws")) {
+                val resp = client.post("/api/v1/auth/ticket") {
+                    header(HttpHeaders.Authorization, "Bearer $adminToken")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"scope":"$scope"}""")
+                }
+                assertEquals(HttpStatusCode.OK, resp.status)
+                assertEquals(60L, json.decodeFromString<TestTicketResponse>(resp.bodyAsText()).expiresInSeconds)
+            }
+
+            // Requisição sem autenticação para .tmp deve retornar 401 antes de validar nome (não vaza 400)
+            assertEquals(
+                HttpStatusCode.Unauthorized,
+                client.get("/api/v1/camera/media/clip/test.mp4.tmp").status
+            )
+
+            // Escopo .tmp rejeitado na emissão de ticket e nos endpoints autenticados GET/DELETE de mídia
+            assertEquals(
+                HttpStatusCode.BadRequest,
+                client.post("/api/v1/auth/ticket") {
+                    header(HttpHeaders.Authorization, "Bearer $adminToken")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"scope":"camera:clip/open.mp4.tmp"}""")
+                }.status
+            )
+            assertEquals(
+                HttpStatusCode.BadRequest,
+                client.get("/api/v1/camera/media/clip/test.mp4.tmp") {
+                    header(HttpHeaders.Authorization, "Bearer $adminToken")
+                }.status
+            )
+            assertEquals(
+                HttpStatusCode.BadRequest,
+                client.delete("/api/v1/camera/media/clip/test.mp4.tmp") {
+                    header(HttpHeaders.Authorization, "Bearer $adminToken")
+                }.status
+            )
+
+            // Token SCOPE_ADMIN NÃO pode ser passado como query parameter ?ticket=
+            assertEquals(
+                HttpStatusCode.Unauthorized,
+                client.get("/api/v1/camera/snapshot?ticket=$adminToken").status
+            )
+            assertEquals(
+                HttpStatusCode.Unauthorized,
+                client.get("/api/v1/camera/media/clip/ev_test.mp4?ticket=$adminToken").status
+            )
+            assertEquals(
+                HttpStatusCode.Unauthorized,
+                client.get("/api/v1/vault/file?path=docs/a.txt&ticket=$adminToken").status
+            )
+        } finally {
+            vaultDir.deleteRecursively()
+            camDir.deleteRecursively()
+        }
+    }
 }

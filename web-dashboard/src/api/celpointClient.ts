@@ -234,6 +234,11 @@ export interface RtspCredentialsResponse {
   rtspUrl: string;
 }
 
+export interface PresenceWebhookTokenResponse {
+  ticket: string;
+  expiresInSeconds: number;
+}
+
 export interface TelemetrySubscription {
   close: () => void;
 }
@@ -265,6 +270,8 @@ export interface CelpointClient {
   stopCamera(token: string): Promise<CameraStatusSnapshot>;
   getRtspCredentials(token: string): Promise<RtspCredentialsResponse>;
   rotateRtspPassword(token: string): Promise<RtspCredentialsResponse>;
+  createPresenceWebhookToken(token: string): Promise<PresenceWebhookTokenResponse>;
+  revokePresenceWebhookTokens(token: string): Promise<void>;
   getCameraSnapshotUrlWithTicket(ticket: string): string;
   listCameraEvents(token: string, limit?: number): Promise<CameraEventRecord[]>;
   listCameraMedia(token: string, kind?: string): Promise<CameraMediaItem[]>;
@@ -585,6 +592,18 @@ export class HttpCelpointClient implements CelpointClient {
       { method: "POST", body: JSON.stringify({ channel }) },
       token
     );
+  }
+
+  createPresenceWebhookToken(token: string): Promise<PresenceWebhookTokenResponse> {
+    return this.requestJson<PresenceWebhookTokenResponse>(
+      "/api/v1/camera/presence/webhook-token",
+      { method: "POST" },
+      token
+    );
+  }
+
+  revokePresenceWebhookTokens(token: string): Promise<void> {
+    return this.requestVoid("/api/v1/camera/presence/webhook-token/revoke", { method: "POST" }, token);
   }
 
   getVaultStatus(token: string): Promise<VaultStatusDto> {

@@ -80,7 +80,7 @@ class TokenManager(
         return "$payloadB64.${urlEncoder.encodeToString(sig)}"
     }
 
-    fun verify(token: String, requiredScope: String = SCOPE_ADMIN): TokenClaims? {
+    private fun verifyCore(token: String): TokenClaims? {
         val dotIndex = token.indexOf('.')
         if (dotIndex <= 0 || dotIndex >= token.length - 1) return null
         val payloadB64 = token.substring(0, dotIndex)
@@ -98,8 +98,20 @@ class TokenManager(
         val now = nowProvider()
         if (now > claims.exp) return null
         if (claims.epoch != epochForScope(claims.scope)) return null
+        return claims
+    }
 
+    fun verify(token: String, requiredScope: String = SCOPE_ADMIN): TokenClaims? {
+        val claims = verifyCore(token) ?: return null
         if (claims.scope != SCOPE_ADMIN && claims.scope != requiredScope) {
+            return null
+        }
+        return claims
+    }
+
+    fun verifyExactScope(token: String, requiredScope: String): TokenClaims? {
+        val claims = verifyCore(token) ?: return null
+        if (claims.scope != requiredScope) {
             return null
         }
         return claims

@@ -107,6 +107,20 @@ class SecurityPrimitivesTest {
     }
 
     @Test
+    fun verifyExactScopeRejectsAdminAndWrongScopes() {
+        val mgr = TokenManager(TokenManager.generateSecretKey(), ttlSeconds = 600L)
+        val admin = mgr.issue("admin")
+        val wsTicket = mgr.issueScopedTicket(TokenManager.SCOPE_WS, ttlSeconds = 60L)
+        val liveTicket = mgr.issueScopedTicket(TokenManager.SCOPE_CAMERA_LIVE, ttlSeconds = 60L)
+
+        assertNotNull(mgr.verifyExactScope(wsTicket, TokenManager.SCOPE_WS))
+        assertNotNull(mgr.verifyExactScope(liveTicket, TokenManager.SCOPE_CAMERA_LIVE))
+        assertNull(mgr.verifyExactScope(admin, TokenManager.SCOPE_WS))
+        assertNull(mgr.verifyExactScope(admin, TokenManager.SCOPE_CAMERA_LIVE))
+        assertNull(mgr.verifyExactScope(wsTicket, TokenManager.SCOPE_CAMERA_LIVE))
+    }
+
+    @Test
     fun localCaGeneratorCreatesValidCaAndServerCertWithSans() {
         val tempDir = Files.createTempDirectory("celpoint-ca-test").toFile()
         try {

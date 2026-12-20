@@ -174,8 +174,12 @@ export const CameraSentinelPage: React.FC<CameraSentinelPageProps> = ({
 
   const [snapshotUrl, setSnapshotUrl] = useState<string>("");
   const [snapshotBroken, setSnapshotBroken] = useState(false);
+  const [snapshotAspect, setSnapshotAspect] = useState<{ w: number; h: number }>({ w: 16, h: 9 });
   const [revealedRtspUrl, setRevealedRtspUrl] = useState<string | null>(null);
+  const [webhookToken, setWebhookToken] = useState<string | null>(null);
   const [mask, setMask] = useState<ParsedMask>({ cols: 16, rows: 12, cells: new Array(192).fill(false) });
+  const [focusedCellIdx, setFocusedCellIdx] = useState(0);
+  const cellRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [paintingMode, setPaintingMode] = useState<boolean | null>(null);
   const lastPointerDownRef = useRef<{ idx: number; ts: number } | null>(null);
 
@@ -185,9 +189,11 @@ export const CameraSentinelPage: React.FC<CameraSentinelPageProps> = ({
   const [mediaTab, setMediaTab] = useState<"events" | "clip" | "timelapse" | "snapshot">("events");
   const [confirmDelete, setConfirmDelete] = useState<{ kind: string; filename: string } | null>(null);
   const [playerMedia, setPlayerMedia] = useState<{
+    kind: string;
+    filename: string;
     title: string;
     url: string;
-    downloadUrl: string;
+    isDemo: boolean;
     isVideo: boolean;
   } | null>(null);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -305,6 +311,14 @@ export const CameraSentinelPage: React.FC<CameraSentinelPageProps> = ({
       window.removeEventListener("pointercancel", stopPainting);
     };
   }, [paintingMode]);
+
+  useEffect(() => {
+    cellRefs.current.length = mask.cells.length;
+  }, [mask.cells.length]);
+
+  useEffect(() => {
+    setWebhookToken(null);
+  }, [token]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -500,15 +514,44 @@ export const CameraSentinelPage: React.FC<CameraSentinelPageProps> = ({
     }
   };
 
+  const handleGenerateWebhookToken = async () => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await client.createPresenceWebhookToken(token);
+      setWebhookToken(res.ticket);
+      setFeedback("Token restrito de webhook gerado (válido por 365 dias). Copie-o agora.");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Erro ao gerar token de webhook.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRevokeWebhookTokens = async () => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      await client.revokePresenceWebhookTokens(token);
+      setWebhookToken(null);
+      setFeedback("Todos os tokens de webhook de presença foram revogados.");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Erro ao revogar tokens de webhook.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const openPlayer = async (kind: string, filename: string) => {
     try {
       const ticket = await client.createTicket(token, `camera:${kind}/${filename}`);
       const url = client.getCameraMediaUrlWithTicket(ticket, kind, filename, false);
-      const downloadUrl = client.getCameraMediaUrlWithTicket(ticket, kind, filename, true);
       setPlayerMedia({
+        kind,
+        filename,
         title: filename,
         url,
-        downloadUrl,
+        isDemo: url === "#demo-video",
         isVideo: kind !== "snapshot"
       });
       window.setTimeout(() => {
@@ -551,6 +594,7 @@ export const CameraSentinelPage: React.FC<CameraSentinelPageProps> = ({
 
   const filteredMedia = media.filter((m) => m.kind === mediaTab);
   const ignoredCount = mask.cells.filter(Boolean).length;
+  const activeCellIdx = Math.min(focusedCellIdx, Math.max(0, mask.cells.length - 1));
 
   return (
     <div className="space-y-6">
@@ -711,11 +755,12 @@ export const CameraSentinelPage: React.FC<CameraSentinelPageProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  setFocusedCellIdx(0);
                   setMask((prev) =>
                     prev.cols === 16 ? resampleMask(prev, 32, 24) : resampleMask(prev, 16, 12)
-                  )
-                }
+                  );
+                }}
                 className="rounded-lg border border-borderSubtle px-2.5 py-1.5 text-xs text-inkMuted"
               >
                 {mask.cols === 16 ? "Grade 32×24" : "Grade 16×12"}
@@ -739,71 +784,111 @@ export const CameraSentinelPage: React.FC<CameraSentinelPageProps> = ({
             </div>
           </div>
 
-          <div
-            className="relative w-full aspect-video rounded-xl overflow-hidden border border-borderSubtle bg-black select-none touch-none"
-            aria-label="Grade de zonas ignoradas sobre a câmera"
-          >
-            {snapshotUrl && !snapshotBroken ? (
-              <img
-                src={snapshotUrl}
-                alt="Frame recente da Câmera Sentinela"
-                onError={() => setSnapshotBroken(true)}
-                className="w-full h-full object-contain opacity-90"
-              />
-            ) : (
-              <div className="w-full h-full flex items-center justify-center text-xs text-inkMuted px-4 text-center">
-                {status?.active
-                  ? "Aguardando primeiro frame capturado..."
-                  : "Inicie a câmera para visualizar o frame ao vivo"}
-              </div>
-            )}
-
+          <div className="w-full flex justify-center">
             <div
-              className="absolute inset-0 grid touch-none"
+              data-testid="roi-stage"
               style={{
-                gridTemplateColumns: `repeat(${mask.cols}, minmax(0, 1fr))`,
-                gridTemplateRows: `repeat(${mask.rows}, minmax(0, 1fr))`
+                aspectRatio: `${snapshotAspect.w} / ${snapshotAspect.h}`,
+                width: "100%",
+                maxWidth:
+                  snapshotAspect.w < snapshotAspect.h
+                    ? `calc(60vh * ${snapshotAspect.w / snapshotAspect.h})`
+                    : undefined
               }}
-              onPointerMove={(e) => {
-                if (paintingMode === null) return;
-                const el = document.elementFromPoint(e.clientX, e.clientY);
-                const idxAttr = el?.getAttribute("data-cell-index");
-                if (idxAttr != null) {
-                  toggleMaskCell(Number(idxAttr), paintingMode);
-                }
-              }}
+              className="relative mx-auto max-w-full rounded-xl overflow-hidden border border-borderSubtle bg-black select-none touch-none"
+              aria-label="Grade de zonas ignoradas sobre a câmera"
             >
-              {mask.cells.map((ignored, idx) => {
-                const row = Math.floor(idx / mask.cols) + 1;
-                const col = (idx % mask.cols) + 1;
-                return (
-                  <button
-                    key={idx}
-                    type="button"
-                    data-cell-index={idx}
-                    aria-label={`Célula ${idx} (Linha ${row}, Coluna ${col}) ${ignored ? "ignorada" : "ativa"}`}
-                    aria-pressed={ignored}
-                    onPointerDown={(e) => {
-                      e.preventDefault();
-                      const targetVal = !ignored;
-                      setPaintingMode(targetVal);
-                      lastPointerDownRef.current = { idx, ts: Date.now() };
-                      toggleMaskCell(idx, targetVal);
-                    }}
-                    onClick={() => {
-                      const prev = lastPointerDownRef.current;
-                      if (prev && prev.idx === idx && Date.now() - prev.ts < 800) {
-                        lastPointerDownRef.current = null;
-                        return;
-                      }
-                      toggleMaskCell(idx);
-                    }}
-                    className={`border border-white/10 transition-colors focus-visible:outline-2 focus-visible:outline-sky-400 ${
-                      ignored ? "bg-red-500/45" : "hover:bg-sky-400/20"
-                    }`}
-                  />
-                );
-              })}
+              {snapshotUrl && !snapshotBroken ? (
+                <img
+                  src={snapshotUrl}
+                  alt="Frame recente da Câmera Sentinela"
+                  onLoad={(e) => {
+                    const { naturalWidth, naturalHeight } = e.currentTarget;
+                    if (naturalWidth > 0 && naturalHeight > 0) {
+                      setSnapshotAspect({ w: naturalWidth, h: naturalHeight });
+                    }
+                  }}
+                  onError={() => setSnapshotBroken(true)}
+                  className="w-full h-full object-fill opacity-90"
+                />
+              ) : (
+                <div className="w-full h-full flex items-center justify-center text-xs text-inkMuted px-4 text-center">
+                  {status?.active
+                    ? "Aguardando primeiro frame capturado..."
+                    : "Inicie a câmera para visualizar o frame ao vivo"}
+                </div>
+              )}
+
+              <div
+                role="group"
+                aria-label="Grade de zonas ignoradas"
+                className="absolute inset-0 grid touch-none"
+                style={{
+                  gridTemplateColumns: `repeat(${mask.cols}, minmax(0, 1fr))`,
+                  gridTemplateRows: `repeat(${mask.rows}, minmax(0, 1fr))`
+                }}
+                onPointerMove={(e) => {
+                  if (paintingMode === null) return;
+                  const el = document.elementFromPoint(e.clientX, e.clientY);
+                  const idxAttr = el?.getAttribute("data-cell-index");
+                  if (idxAttr != null) {
+                    toggleMaskCell(Number(idxAttr), paintingMode);
+                  }
+                }}
+              >
+                {mask.cells.map((ignored, idx) => {
+                  const row = Math.floor(idx / mask.cols) + 1;
+                  const col = (idx % mask.cols) + 1;
+                  return (
+                    <button
+                      key={idx}
+                      ref={(el) => {
+                        cellRefs.current[idx] = el;
+                      }}
+                      type="button"
+                      tabIndex={idx === activeCellIdx ? 0 : -1}
+                      data-cell-index={idx}
+                      aria-label={`Célula ${idx} (Linha ${row}, Coluna ${col}) ${ignored ? "ignorada" : "ativa"}`}
+                      aria-pressed={ignored}
+                      onFocus={() => setFocusedCellIdx(idx)}
+                      onKeyDown={(e) => {
+                        const rowStart = Math.floor(idx / mask.cols) * mask.cols;
+                        const rowEnd = rowStart + mask.cols - 1;
+                        let nextIdx: number | null = null;
+                        if (e.key === "ArrowRight") nextIdx = Math.min(rowEnd, idx + 1);
+                        else if (e.key === "ArrowLeft") nextIdx = Math.max(rowStart, idx - 1);
+                        else if (e.key === "ArrowDown") nextIdx = Math.min(mask.cells.length - 1, idx + mask.cols);
+                        else if (e.key === "ArrowUp") nextIdx = Math.max(0, idx - mask.cols);
+                        else if (e.key === "Home") nextIdx = e.ctrlKey ? 0 : rowStart;
+                        else if (e.key === "End") nextIdx = e.ctrlKey ? mask.cells.length - 1 : rowEnd;
+                        if (nextIdx !== null) {
+                          e.preventDefault();
+                          setFocusedCellIdx(nextIdx);
+                          cellRefs.current[nextIdx]?.focus();
+                        }
+                      }}
+                      onPointerDown={(e) => {
+                        e.preventDefault();
+                        const targetVal = !ignored;
+                        setPaintingMode(targetVal);
+                        lastPointerDownRef.current = { idx, ts: Date.now() };
+                        toggleMaskCell(idx, targetVal);
+                      }}
+                      onClick={() => {
+                        const prev = lastPointerDownRef.current;
+                        if (prev && prev.idx === idx && Date.now() - prev.ts < 800) {
+                          lastPointerDownRef.current = null;
+                          return;
+                        }
+                        toggleMaskCell(idx);
+                      }}
+                      className={`border border-white/10 transition-colors focus-visible:outline-2 focus-visible:outline-sky-400 ${
+                        ignored ? "bg-red-500/45" : "hover:bg-sky-400/20"
+                      }`}
+                    />
+                  );
+                })}
+              </div>
             </div>
           </div>
         </div>
@@ -1257,6 +1342,47 @@ export const CameraSentinelPage: React.FC<CameraSentinelPageProps> = ({
                   </span>
                 ))}
               </div>
+              <div className="pt-2 border-t border-borderSubtle space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleGenerateWebhookToken}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-borderSubtle bg-surfaceAlt px-3 py-1.5 text-xs font-semibold"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Gerar Token Webhook</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleRevokeWebhookTokens}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs font-semibold text-red-400"
+                  >
+                    <span>Revogar Tokens Webhook</span>
+                  </button>
+                </div>
+                {webhookToken && (
+                  <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2 text-xs space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="font-semibold text-amber-300">
+                        Token restrito (escopo presence:webhook — use em Authorization: Bearer):
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(webhookToken).catch(() => {});
+                          setFeedback("Token de webhook copiado.");
+                        }}
+                        className="shrink-0 rounded-md border border-amber-400/50 px-2 py-0.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/20"
+                      >
+                        Copiar
+                      </button>
+                    </div>
+                    <code className="block break-all select-all font-mono text-[11px]">{webhookToken}</code>
+                  </div>
+                )}
+              </div>
             </div>
 
             <button
@@ -1413,9 +1539,9 @@ export const CameraSentinelPage: React.FC<CameraSentinelPageProps> = ({
                 <label className="space-y-1">
                   <span className="text-inkMuted">Usuário SMTP</span>
                   <input
-                    type="email"
+                    type="text"
                     aria-label="Usuário SMTP"
-                    placeholder="usuario@exemplo.com"
+                    placeholder="usuario@exemplo.com ou apikey"
                     className="cp-input"
                     value={alertDraft.smtpUser}
                     onChange={(e) => setAlertDraft({ ...alertDraft, smtpUser: e.target.value })}
@@ -1442,6 +1568,15 @@ export const CameraSentinelPage: React.FC<CameraSentinelPageProps> = ({
                     value={alertDraft.smtpTo}
                     onChange={(e) => setAlertDraft({ ...alertDraft, smtpTo: e.target.value })}
                   />
+                </label>
+                <label className="inline-flex items-center gap-2 font-medium sm:col-span-2">
+                  <input
+                    type="checkbox"
+                    aria-label="Usar STARTTLS no SMTP"
+                    checked={alertDraft.smtpStartTls}
+                    onChange={(e) => setAlertDraft({ ...alertDraft, smtpStartTls: e.target.checked })}
+                  />
+                  <span>Usar STARTTLS (porta 587)</span>
                 </label>
               </div>
             </fieldset>
@@ -1472,15 +1607,15 @@ export const CameraSentinelPage: React.FC<CameraSentinelPageProps> = ({
                 {playerMedia.title}
               </h3>
               <div className="flex items-center gap-2 shrink-0">
-                {playerMedia.downloadUrl !== "#demo-video" && (
-                  <a
-                    href={playerMedia.downloadUrl}
-                    download={playerMedia.title}
+                {!playerMedia.isDemo && (
+                  <button
+                    type="button"
+                    onClick={() => triggerDownload(playerMedia.kind, playerMedia.filename)}
                     className="inline-flex items-center gap-1 rounded-lg border border-borderSubtle px-2.5 py-1.5 text-xs font-medium"
                   >
                     <Download className="w-3.5 h-3.5" aria-hidden="true" />
                     <span>Baixar</span>
-                  </a>
+                  </button>
                 )}
                 <button
                   type="button"
